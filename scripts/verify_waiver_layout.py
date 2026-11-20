@@ -341,11 +341,17 @@ def inspect_suite(
         return info
 
     if suite == module_name:
-        report.add(
-            where,
-            "txt 文件名等于模块名，疑似「一模块一文件」的模块级合并材料（R2/R8：一 Testsuite 一文件）",
-            legacy_ok=True,
-        )
+        other_suites = {m.group(2) for m in CASE_RE.finditer(text) if m.group(2) != suite}
+        if other_suites:
+            report.add(
+                where,
+                "txt 文件名等于模块名，且正文含其它 Testsuite（R2/R8：一 Testsuite 一文件）",
+                legacy_ok=True,
+            )
+        else:
+            report.warnings.append(
+                f"{where}: txt 文件名与模块名相同，但正文只含同名 Testsuite（按一 Testsuite 一文件处理）"
+            )
 
     validate_sections(report, where, text)
     info.cases = validate_cases(report, where, module_name, suite, text)
