@@ -515,6 +515,15 @@ class Phase3RunnerTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("rejected", rationale)
 
+    def test_ota_verdict_ignores_param_error_text_as_commitid(self) -> None:
+        """设备没有 commitid 时 `param get` 把错误文本打到 stdout，不能当成 commit 比对。"""
+        metadata = {"target_version": None, "target_version_evidence": "absent"}
+        before = {"software_version": "1.5.0", "boot_completed": "true", "firmware_commitid": ""}
+        after = {"software_version": "OpenHarmony 6.1.0.35", "boot_completed": "true",
+                 "firmware_commitid": 'Get parameter "const.product.firmware.commitid" fail! errNum is:106!'}
+        passed, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after, "pkg|pass||")
+        self.assertTrue(passed, rationale)
+
     def test_ota_verdict_requires_commitid_match_when_device_exposes_one(self) -> None:
         metadata = {"target_version": "OpenHarmony 6.1.0.32", "target_version_evidence": "package"}
         before = {"software_version": "1.3.0", "boot_completed": "true", "firmware_commitid": ""}
@@ -882,6 +891,10 @@ class MrDescriptionTests(unittest.TestCase):
         updated = runner.rewrite_sections("## 具体:\n做了点事", {"## 测试结果:": "- 20/20"})
         self.assertIn("## 测试结果:", updated)
         self.assertTrue(updated.strip().endswith("- 20/20"))
+
+    def test_empty_results_do_not_overwrite_the_description(self) -> None:
+        """失败轮没有结果时不能把已有「测试结果」覆盖成「未产出」。"""
+        self.assertEqual(runner.mr_result_sections({"phase3": {"attempts": [], "regression": {}}}), {})
 
     def test_result_sections_carry_regression_numbers_and_reports(self) -> None:
         state = {

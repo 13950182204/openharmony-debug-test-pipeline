@@ -450,7 +450,7 @@ def ota_verdict(metadata: dict[str, Any], source_sha: str, before: dict[str, str
         return False, "updater result is not pass"
     if after.get("boot_completed", "").strip() != "true":
         return False, f"device online but boot_completed={after.get('boot_completed')!r}"
-    actual_commit = after.get("firmware_commitid", "").strip()
+    actual_commit = normalized_commit(after.get("firmware_commitid"))
     if actual_commit and not target_verified_by_commitid(source_sha, after):
         return False, (f"firmware commitid mismatch: device={actual_commit!r}, "
                        f"build={str(source_sha)[:12]!r}")
@@ -460,6 +460,20 @@ def ota_verdict(metadata: dict[str, Any], source_sha: str, before: dict[str, str
     notes.append("before=" + str(before.get("software_version", "")))
     notes.append("after=" + str(after.get("software_version", "")))
     return True, "; ".join(notes)
+
+
+COMMIT_PATTERN = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def normalized_commit(value: Any) -> str:
+    """只认十六进制 commit 串。
+
+    设备 `param get` 失败时会把错误文本打到 stdout（实测 rk3568：
+    `Get parameter "const.product.firmware.commitid" fail! errNum is:106!`），
+    原样当 commit 用会把成功的 OTA 判成「commitid mismatch」并空等超时。
+    """
+    text = str(value or "").strip()
+    return text.lower() if COMMIT_PATTERN.fullmatch(text) else ""
 
 
 def target_verified_by_commitid(source_sha: str, snapshot: dict[str, str]) -> bool:
@@ -472,7 +486,7 @@ def target_verified_by_commitid(source_sha: str, snapshot: dict[str, str]) -> bo
     if isinstance(source_sha, dict):
         source_sha = source_sha.get("verified") or source_sha.get("requested") or ""
     expected = str(source_sha or "").strip().lower()
-    actual = snapshot.get("firmware_commitid", "").strip().lower()
+    actual = normalized_commit(snapshot.get("firmware_commitid"))
     if not expected or not actual:
         return False
     return actual.startswith(expected[:12]) or expected.startswith(actual[:12])
@@ -1396,11 +1410,15 @@ def mr_result_sections(state: dict[str, Any]) -> dict[str, str]:
                 result_lines.append(f"  - `{item.get('id')}`：`{item.get('status')}`")
             for directory in (item.get("evidence") or {}).get("report_dirs") or []:
                 result_lines.append(f"    - 报告：`{directory}`")
-    if not result_lines:
-        result_lines.append("- 本次 run 未产出可用结果（见上方证据）。")
+    # 没有真实结果时**不改描述**：失败轮把「测试结果」写成「未产出」会盖掉已经验证过的
+    # 内容（实测 2026-11-30），失败细节本就写在 MR 评论里。
+    sections: dict[str, str] = {}
+    if result_lines:
+        sections["## 测试结果:"] = "\n".join(result_lines)
     images = [str(item).strip() for item in phase3.get("evidence_images") or [] if str(item).strip()]
-    shot_lines = images or ["- 本次未上传回归截图。"]
-    return {"## 测试结果:": "\n".join(result_lines), "## 测试结果截图:": "\n".join(shot_lines)}
+    if images:
+        sections["## 测试结果截图:"] = "\n".join(images)
+    return sections
 
 
 def rewrite_sections(description: str, replacements: dict[str, str]) -> str:
@@ -1448,7 +1466,10 @@ def sync_mr_description(state: dict[str, Any]) -> dict[str, str]:
     try:
         current = json.loads(run_command(["glab", "api", "--hostname", host, endpoint], timeout=60))
         description = str(current.get("description") or "")
-        updated = rewrite_sections(description, mr_result_sections(state))
+        sections = mr_result_sections(state)
+        if not sections:
+            return {"status": "skipped", "detail": "no results to sync"}
+        updated = rewrite_sections(description, sections)
         if updated.strip() == description.strip():
             return {"status": "unchanged"}
         run_command(["glab", "api", "--hostname", host, "-X", "PUT", endpoint, "-f", f"description={updated}"],
