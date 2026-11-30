@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "rk3568-dh909-primary",
+  "jenkins": {
+    "job": "OpenHarmony-V6.1-MR-rk3568",
+    "required_parameters": [
+      "MR_IID",
+      "SOURCE_SHA"
+    ],
+    "parameters": {
+      "MR_IID": [],
+      "SOURCE_SHA": [],
+      "TARGET_SHA": [],
+      "TARGET_BRANCH": []
+    },
+    "devices": [
+      "rk3568_dsi_800x1280"
+    ]
+  },
+  "artifact": {
+    "relative_path": "openharmony_V6.1/out/ota/*.zip",
+    "remote_path": "/data/updater/updater_full.zip",
+    "mode": "full",
+    "source_version_property": "software_version",
+    "preferred": [
+      "openharmony_V6.1/out/ota/update.zip",
+      "openharmony_V6.1/out/ota/updater_full.zip"
+    ]
+  },
+  "devices": [
+    {
+      "role": "primary",
+      "serial": "ea010e32533332424710a700b60d5c00",
+      "product_name": "园区门禁终端",
+      "product_model": "DH-909HD-B24",
+      "product_brand": "DNAKE",
+      "device_tree_model": "rockchip,rk3568"
+    },
+    {
+      "role": "standby",
+      "serial": "150100424a54443452039b8fbe458a00",
+      "product_name": "园区门禁终端",
+      "product_model": "DH-909HD-B24",
+      "product_brand": "DNAKE",
+      "device_tree_model": "rockchip,rk3568"
+    }
+  ],
+  "reconnect_timeout_seconds": 900,
+  "poll_interval_seconds": 5
+}

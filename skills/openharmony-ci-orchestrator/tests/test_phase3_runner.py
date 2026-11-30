@@ -477,6 +477,57 @@ class Phase3RunnerTests(unittest.TestCase):
         self.assertFalse(runner.source_version_matches(metadata, snapshot, "software_version"))
         self.assertTrue(runner.source_version_matches(metadata, snapshot, "ohos_fullname"))
 
+    def test_package_without_target_version_is_not_rejected(self) -> None:
+        """rk3568 的 pack 只有 version_list：不再因为缺 softVersion 拒绝出包。"""
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "update.zip"
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("version_list", "OpenHarmony 6.1.0.35\n1.5.0\n")
+            metadata = runner.package_metadata(package)
+        self.assertIsNone(metadata["target_version"])
+        self.assertEqual(metadata["target_version_evidence"], "absent")
+        self.assertEqual(metadata["source_versions"], ["OpenHarmony 6.1.0.35", "1.5.0"])
+
+    def test_ota_verdict_passes_on_updater_result_when_target_absent(self) -> None:
+        """没有目标版本时：updater pass + boot completed 即通过，版本串只作证据。"""
+        metadata = {"target_version": None, "target_version_evidence": "absent"}
+        before = {"software_version": "1.5.0", "boot_completed": "true", "firmware_commitid": ""}
+        after = {"software_version": "OpenHarmony 6.1.0.35", "boot_completed": "true",
+                 "firmware_commitid": ""}
+        passed, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after, "pkg|pass||install_time=9|")
+        self.assertTrue(passed, rationale)
+        self.assertIn("after=OpenHarmony 6.1.0.35", rationale)
+
+    def test_ota_verdict_rejects_without_updater_pass_or_boot(self) -> None:
+        metadata = {"target_version": None, "target_version_evidence": "absent"}
+        before = {"software_version": "1.5.0", "boot_completed": "true", "firmware_commitid": ""}
+        after = {"software_version": "OpenHarmony 6.1.0.35", "boot_completed": "true",
+                 "firmware_commitid": ""}
+        ok, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after, "pkg|fail||")
+        self.assertFalse(ok)
+        self.assertIn("not pass", rationale)
+        ok, rationale = runner.ota_verdict(metadata, "086616e3a99", before,
+                                          dict(after, boot_completed="false"), "pkg|pass||")
+        self.assertFalse(ok)
+        self.assertIn("boot_completed", rationale)
+        ok, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after,
+                                          "Version Check Fail: device software.version=1.5.0")
+        self.assertFalse(ok)
+        self.assertIn("rejected", rationale)
+
+    def test_ota_verdict_requires_commitid_match_when_device_exposes_one(self) -> None:
+        metadata = {"target_version": "OpenHarmony 6.1.0.32", "target_version_evidence": "package"}
+        before = {"software_version": "1.3.0", "boot_completed": "true", "firmware_commitid": ""}
+        after = {"software_version": "OpenHarmony 6.1.0.32", "boot_completed": "true",
+                 "firmware_commitid": "0123456789abcdef"}
+        ok, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after, "pkg|pass||")
+        self.assertFalse(ok)
+        self.assertIn("commitid", rationale)
+        after_ok = dict(after, firmware_commitid="086616e3a992b833")
+        ok, rationale = runner.ota_verdict(metadata, "086616e3a99", before, after_ok, "pkg|pass||")
+        self.assertTrue(ok, rationale)
+        self.assertIn("version_match=true", rationale)
+
     def test_mr_note_surfaces_updater_version_rejection(self) -> None:
         state = {
             "run_id": "run-1",
@@ -798,6 +849,61 @@ class Phase3RunnerTests(unittest.TestCase):
                 self.assertIn("No archived OTA package matched", state["phase3"]["error"])
             finally:
                 stub.stop()
+
+
+class MrDescriptionTests(unittest.TestCase):
+    """收口时只重写「测试结果 / 测试结果截图」两节，其余原样保留。"""
+
+    def test_rewrite_replaces_only_result_sections(self) -> None:
+        description = "\n".join([
+            "## 具体:",
+            "补 800x1280 面板物理尺寸",
+            "",
+            "## 测试结果:",
+            "- 待 CI 构建 + OTA 后回归",
+            "",
+            "## 测试结果截图:",
+            "- 待补",
+            "",
+            "## 风险:",
+            "无",
+        ])
+        updated = runner.rewrite_sections(description, {
+            "## 测试结果:": "- 61/61 通过",
+            "## 测试结果截图:": "![a](/uploads/x/a.png)",
+        })
+        self.assertIn("补 800x1280 面板物理尺寸", updated)
+        self.assertIn("61/61 通过", updated)
+        self.assertIn("/uploads/x/a.png", updated)
+        self.assertNotIn("待 CI 构建", updated)
+        self.assertIn("## 风险:", updated)
+
+    def test_rewrite_appends_missing_sections(self) -> None:
+        updated = runner.rewrite_sections("## 具体:\n做了点事", {"## 测试结果:": "- 20/20"})
+        self.assertIn("## 测试结果:", updated)
+        self.assertTrue(updated.strip().endswith("- 20/20"))
+
+    def test_result_sections_carry_regression_numbers_and_reports(self) -> None:
+        state = {
+            "run_id": "run-1",
+            "phase3": {
+                "attempts": [{"serial": "sn1", "status": "passed", "verdict": "after=OpenHarmony 6.1.0.35",
+                              "after": {"software_version": "OpenHarmony 6.1.0.35", "boot_completed": "true"}}],
+                "regression": {"status": "PASS", "results": [{
+                    "id": "xts-rerun-rk3568", "status": "PASS",
+                    "verdict": {"total": 61, "passed": 61, "failed": 0,
+                                "per_module_status": {"A": "PASS", "B": "PASS"}},
+                    "evidence": {"report_dirs": ["/r/A", "/r/B"]},
+                }]},
+                "evidence_images": ["![x](/uploads/x/x.png)"],
+            },
+        }
+        sections = runner.mr_result_sections(state)
+        result = sections["## 测试结果:"]
+        self.assertIn("61/61 通过", result)
+        self.assertIn("/r/A", result)
+        self.assertIn("OpenHarmony 6.1.0.35", result)
+        self.assertIn("/uploads/x/x.png", sections["## 测试结果截图:"])
 
 
 class XtsRerunTests(unittest.TestCase):

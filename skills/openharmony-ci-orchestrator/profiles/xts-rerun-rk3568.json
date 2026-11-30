@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "xts-rerun-rk3568",
+  "boards": [
+    "rk3568-dh909-primary"
+  ],
+  "kind": "xts-rerun",
+  "description": "OTA 成功后重跑本次修复涉及的显示模块（ActsDisplayNdkApi14Test / ActsDisplayNdkTest）；只有请求的测试项全部用例通过才算 PASS。",
+  "runner_dir": "/mnt/d/ohos/XTS6.1/testcase/acts",
+  "action": "run",
+  "task": "acts",
+  "config": "config/user_config.dsh-auto.xml",
+  "modules": [
+    "ActsDisplayNdkApi14Test",
+    "ActsDisplayNdkTest"
+  ],
+  "timeout_seconds": 3600,
+  "pass_criteria": [
+    "请求的每个测试项都有结果记录（没跑到 ≠ 通过）",
+    "所有用例 result=true",
+    "任一用例失败即 FAIL；一个都没跑成记 INCONCLUSIVE"
+  ],
+  "notes": [
+    "-sn 由 phase-3 runner 按 DUT serial 覆盖，配置文件里的 <sn> 不生效",
+    "report 目录落在 /mnt/d/ohos/XTS6.1/testcase/acts/reports/ci/<时间戳>",
+    "xdevice 必须在 Windows 侧执行（WSL 连不到 Windows hdc 服务的 8710）"
+  ],
+  "runner_host": "windows",
+  "windows_python": "C:\\Users\\super_JunieR\\AppData\\Local\\Programs\\Python\\Python38\\python.exe",
+  "session_root": "/mnt/d/ohos/XTS6.1/testcase/acts/reports/ci"
+}

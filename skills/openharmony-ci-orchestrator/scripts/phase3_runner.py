@@ -353,7 +353,8 @@ def available_kib(df_line: str) -> int:
     raise Phase3Error(f"Unable to parse /data free space from: {df_line!r}")
 
 
-def package_metadata(package: Path, console_target_version: str | None = None) -> dict[str, Any]:
+def package_metadata(package: Path, console_target_version: str | None = None,
+                     declared_target_version: str | None = None) -> dict[str, Any]:
     source_versions: list[str] = []
     target_versions: list[str] = []
     try:
@@ -384,11 +385,25 @@ def package_metadata(package: Path, console_target_version: str | None = None) -
     if not target_versions and console_target_version:
         target_versions = [console_target_version]
         target_evidence = "jenkins_console"
-    if len(set(target_versions)) != 1:
+    if not target_versions and declared_target_version:
+        # 部分芯片（实测 rk3568）的 pack 只产 update.bin + version_list，包内既无
+        # updater_specified_config.xml，console 也不打 [VERSION] 包版本行；此时允许
+        # profile 的 artifact.target_version 显式声明目标版本（校验"升级后系统版本"用）。
+        target_versions = [declared_target_version]
+        target_evidence = "profile_declared"
+    if len(set(target_versions)) > 1:
         raise Phase3Error(f"OTA package must expose one target softVersion, got {target_versions!r}")
+    # 三处来源都没有目标版本时不再拒绝出包：rk3568 的 pack 只产 update.bin + version_list，
+    # 这个值在本产品上没有任何可靠来源（实测），曾经靠 profile 手填，升级后版本串一变就
+    # 把成功的 OTA 判成失败。目标版本降级为**证据**，通过门禁交给 updater 结果 + boot 完成。
+    if target_versions:
+        target_version = target_versions[0]
+    else:
+        target_version = None
+        target_evidence = "absent"
     return {
         "source_versions": source_versions,
-        "target_version": target_versions[0],
+        "target_version": target_version,
         "target_version_evidence": target_evidence,
         "size": package.stat().st_size,
     }
@@ -404,8 +419,47 @@ def source_version_matches(
 
 
 def target_version_matches(metadata: dict[str, Any], snapshot: dict[str, str]) -> bool:
+    """目标版本串是否与设备一致；`target_version` 为空（包/console/profile 都没给）时返回 False。
+
+    这个判据现在是**证据**而不是门禁：判通过看 `ota_verdict()`。
+    """
+    if not metadata.get("target_version"):
+        return False
     target = normalized(metadata["target_version"])
-    return target in {normalized(snapshot["software_version"]), normalized(snapshot["ohos_fullname"])}
+    values = {normalized(snapshot.get(key, "")) for key in ("software_version", "ohos_fullname")}
+    return target in values
+
+
+def ota_verdict(metadata: dict[str, Any], source_sha: str, before: dict[str, str],
+                after: dict[str, str], evidence: str) -> tuple[bool, str]:
+    """OTA 是否成功。返回 (是否通过, 说明)。
+
+    硬门禁只有三条：updater 报告 pass、设备回到正常启动完成态、updater 日志里没有拒绝语。
+    版本串与 commitid 都是**证据**：
+    - commitid 存在时必须等于本次构建的源 SHA（错包防护，a333 有效）；
+    - 目标版本能取到时只记录是否吻合，不阻断。
+    刷错包的风险由前置 `source_version_matches()`（包内 version_list 白名单）与 updater 自身的
+    Version Check 承担。
+
+    shortcut: 同版本重刷（版本串不变）时版本证据为空，判据只剩 updater 结果 + boot，
+    要更硬的证据需要固件提供 `const.product.firmware.commitid`（rk3568 当前没有）。
+    """
+    if re.search(r"Version Check Fail|verify updater params fail|update not succ", evidence, re.IGNORECASE):
+        return False, "updater rejected the OTA package"
+    if not updater_reported_pass(evidence):
+        return False, "updater result is not pass"
+    if after.get("boot_completed", "").strip() != "true":
+        return False, f"device online but boot_completed={after.get('boot_completed')!r}"
+    actual_commit = after.get("firmware_commitid", "").strip()
+    if actual_commit and not target_verified_by_commitid(source_sha, after):
+        return False, (f"firmware commitid mismatch: device={actual_commit!r}, "
+                       f"build={str(source_sha)[:12]!r}")
+    notes = []
+    if metadata.get("target_version"):
+        notes.append("version_match=" + ("true" if target_version_matches(metadata, after) else "false"))
+    notes.append("before=" + str(before.get("software_version", "")))
+    notes.append("after=" + str(after.get("software_version", "")))
+    return True, "; ".join(notes)
 
 
 def target_verified_by_commitid(source_sha: str, snapshot: dict[str, str]) -> bool:
@@ -748,27 +802,14 @@ def perform_ota(device: dict[str, Any], package: Path, metadata: dict[str, Any],
                     if after["boot_completed"].strip() == "true":
                         require_device_ready(device, after)
                         evidence = collect_updater_evidence(serial)
-                        if re.search(
-                            r"Version Check Fail|verify updater params fail|update not succ",
-                            evidence,
-                            re.IGNORECASE,
-                        ):
-                            raise Phase3Error("Updater rejected the OTA package after returning to normal boot")
-                        # 目标判定：版本串匹配，或（更硬）设备固件 commitid 等于本次构建的源 SHA。
-                        if not (
-                            target_version_matches(metadata, after)
-                            or target_verified_by_commitid(source_sha, after)
-                        ):
-                            last_blocker = (
-                                "target version not matched: package softVersion="
-                                f"{metadata['target_version']!r}, device software_version="
-                                f"{after['software_version']!r}, ohos_fullname={after['ohos_fullname']!r}, "
-                                f"firmware_commitid={after.get('firmware_commitid', '')!r}"
-                            )
+                        # 判据见 ota_verdict()：updater pass + boot completed 为硬门禁，
+                        # 版本串只作证据（rk3568 包没有可靠目标版本来源，不能当门禁）。
+                        passed, rationale = ota_verdict(metadata, source_sha, before, after, evidence)
+                        if not passed:
+                            last_blocker = f"OTA not verified: {rationale}"
                             time.sleep(int(profile["poll_interval_seconds"]))
                             continue
-                        if not updater_reported_pass(evidence):
-                            raise Phase3Error("Updater result is not pass after device returned")
+                        attempt["verdict"] = rationale
                         post_notes = device_identity_mismatches(device, after)
                         if post_notes:
                             attempt["identity_notes_after"] = post_notes
@@ -903,7 +944,10 @@ def build_xts_command(regression: dict[str, Any], runner_dir: Path, config: Path
         str(regression.get("action") or "run"), str(regression.get("task") or "acts"),
         "-c", convert(config),
         "-sn", serial,
-        "-l", *modules,
+        # xdevice 的 -l 用 **分号** 分隔模块（`config.testlist.split(";")`，见
+        # xdevice/_core/executor/source.py:192）；写成空格会被拼成一个模块名，
+        # 报 `Test source 'X' or its json does not exist`。实测 2026-11-30 rk3568 回归。
+        "-l", ";".join(modules),
         "-rp", convert(report_dir),
         "-tcpath", convert(runner_dir / "testcases"),
         "-respath", convert(runner_dir / "resource"),
@@ -918,6 +962,18 @@ def build_xts_command(regression: dict[str, Any], runner_dir: Path, config: Path
                 "that has xdevice installed)")
         return ["/mnt/c/Windows/System32/cmd.exe", "/c", python, "-m", "xdevice", *arguments]
     return ["xdevice", *arguments]
+
+
+def module_bundle_name(runner_dir: Path, module: str) -> str | None:
+    """模块 json 里声明的 bundle-name（用于执行前清掉同名的旧安装）。"""
+    path = runner_dir / "testcases" / f"{module}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    driver = data.get("driver") if isinstance(data, dict) else None
+    bundle = driver.get("bundle-name") if isinstance(driver, dict) else None
+    return str(bundle).strip() or None if bundle else None
 
 
 def run_xts_rerun(regression: dict[str, Any], serial: str,
@@ -968,57 +1024,142 @@ def run_xts_rerun(regression: dict[str, Any], serial: str,
     except OSError as error:
         entry["evidence"] = {"error": f"cannot create report directory under {session_root}: {error}"}
         return entry
-    try:
-        command = build_xts_command(regression, runner_dir, config, report_dir, modules, serial)
-    except Phase3Error as error:
-        entry["evidence"] = {"error": str(error)}
-        return entry
     entry["modules"] = modules
     entry["runner_host"] = str(regression.get("runner_host") or "local")
-    entry["command"] = " ".join(shlex.quote(part) for part in command)
-    entry["report_dir"] = str(report_dir)
     timeout = int(regression.get("timeout_seconds") or 3600)
-    try:
-        output = run_command(
-            command, timeout=timeout, check=False, max_capture=MAX_CAPTURE,
-            # xdevice 以 cwd 为基准找 config/<task>.json（`-c` 不替代这一点，实测报
-            # [Environment-0101015] Task file does not exist, file name: acts.json）。
-            cwd=str(runner_dir) if runner_dir.is_dir() else None,
-            decode_errors="replace",
-        )
-    except (OSError, subprocess.SubprocessError, Phase3Error) as error:
-        entry["evidence"] = {"error": f"xdevice could not run: {error}", "command": entry["command"]}
-        return entry
-    entry["runner_tail"] = captured(output)
-    try:
-        verdict = test_harness.verdict(report_dir, modules)
-    except test_harness.ReportError as error:
-        entry["status"] = "INCONCLUSIVE"
-        entry["evidence"] = {"error": str(error), "command": entry["command"],
-                             "runner_tail": entry["runner_tail"]}
-        return entry
-    entry["verdict"] = {key: verdict[key] for key in
-                        ("requested", "matched", "missing", "total", "passed", "failed",
-                         "skipped", "failed_cases", "report_files")}
+    # 多模块必须**逐模块独立执行**：本地 XTS 包里多个模块常共用同一个 bundle-name
+    # （本项目两个 DisplayNdk 模块都是 com.example.myapplication），一次调用里装第二个
+    # HAP 会因签名信息不一致被拒（error 9568332 install sign info inconsistent），
+    # 整套用例 0 条执行。逐模块执行 + 合并判定：任一模块 FAIL 即 FAIL，没跑成记 INCONCLUSIVE。
+    per_module = len(modules) > 1
+    commands: list[str] = []
+    tails: list[str] = []
+    report_dirs: list[str] = []
+    statuses: list[str] = []
+    suites: list[dict[str, Any]] = []
+    failed_cases: list[str] = []
+    report_files: list[str] = []
+    for module in modules:
+        target_dir = (report_dir / module) if per_module else report_dir
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            command = build_xts_command(regression, runner_dir, config, target_dir, [module], serial)
+        except (OSError, Phase3Error) as error:
+            entry["evidence"] = {"error": str(error)}
+            return entry
+        # OTA 换包后，设备上可能还留着**升级前**装的同名 bundle（签名信任随新镜像变化），
+        # 直接装新 HAP 会报 error 9568332 install sign info inconsistent，整套用例 0 条执行。
+        # 执行前按模块 json 的 bundle-name 清一次（测试包专用，失败忽略）。
+        bundle = module_bundle_name(runner_dir, module)
+        if bundle:
+            try:
+                shell(serial, f"bm uninstall -n {bundle}", check=False)
+            except (OSError, subprocess.SubprocessError, Phase3Error):
+                pass
+        commands.append(" ".join(shlex.quote(part) for part in command))
+        try:
+            output = run_command(
+                command, timeout=timeout, check=False, max_capture=MAX_CAPTURE,
+                # xdevice 以 cwd 为基准找 config/<task>.json（`-c` 不替代这一点，实测报
+                # [Environment-0101015] Task file does not exist, file name: acts.json）。
+                cwd=str(runner_dir) if runner_dir.is_dir() else None,
+                decode_errors="replace",
+            )
+        except (OSError, subprocess.SubprocessError, Phase3Error) as error:
+            entry["evidence"] = {"error": f"xdevice could not run: {error}", "command": commands[-1]}
+            return entry
+        tails.append(f"### {module}\n{captured(output)}")
+        report_dirs.append(str(target_dir))
+        try:
+            verdict = test_harness.verdict(target_dir, [module])
+        except test_harness.ReportError as error:
+            entry["status"] = "INCONCLUSIVE"
+            entry["evidence"] = {"error": str(error), "command": commands[-1],
+                                 "runner_tail": tails[-1], "report_dir": str(target_dir)}
+            return entry
+        statuses.append(verdict["status"])
+        suites.extend({"name": item["name"], "total": item["total"], "passed": item["passed"],
+                       "failed": item["failed"], "skipped": item["skipped"]}
+                      for item in verdict["suites"])
+        failed_cases.extend(verdict["failed_cases"])
+        report_files.extend(str(item) for item in verdict["report_files"])
+    entry["command"] = " && ".join(commands)
+    entry["report_dir"] = report_dirs[0] if len(report_dirs) == 1 else str(report_dir)
+    entry["runner_tail"] = "\n".join(tails)
+    entry["verdict"] = {
+        "requested": modules,
+        "total": sum(item["total"] for item in suites),
+        "passed": sum(item["passed"] for item in suites),
+        "failed": sum(item["failed"] for item in suites),
+        "skipped": sum(item["skipped"] for item in suites),
+        "failed_cases": failed_cases,
+        "report_files": report_files,
+        "per_module_status": dict(zip(modules, statuses)),
+    }
     entry["evidence"] = {
-        "report_dir": verdict["report_dir"],
-        "suites": [{"name": item["name"], "total": item["total"], "passed": item["passed"],
-                    "failed": item["failed"], "skipped": item["skipped"]}
-                   for item in verdict["suites"]],
-        "failed_cases": verdict["failed_cases"],
+        "report_dir": entry["report_dir"],
+        "report_dirs": report_dirs,
+        "suites": suites,
+        "failed_cases": failed_cases,
+        "failed_cases_by_module": dict(zip(modules, [[] for _ in modules])),
         "runner_tail": entry["runner_tail"],
     }
-    entry["status"] = verdict["status"]
+    if "FAIL" in statuses:
+        entry["status"] = "FAIL"
+    elif statuses and all(item == "PASS" for item in statuses):
+        entry["status"] = "PASS"
+    else:
+        entry["status"] = "INCONCLUSIVE"
     return entry
+
+
+def smoke_profiles_for(board_id: str) -> list[dict[str, Any]]:
+    """该板子允许的 OTA 冒烟 profile（按 boards 白名单匹配，不写死 a333）。
+
+    2026-11-30：冒烟 profile 原先写死 `a333-ota-smoke-v1`，rk3568 板子一进回归就被
+    「Regression profile a333-ota-smoke-v1 is not allowed for rk3568-dh909-primary」拦下。
+    改为按 `<board_id> in profile.boards` 选，找不到时由调用方跑内置冒烟（始终执行）。
+    """
+    found: list[dict[str, Any]] = []
+    for path in sorted(PROFILES_DIR.glob("*-ota-smoke-*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("kind") == "ota-smoke" and board_id in (data.get("boards") or []):
+            found.append(data)
+    return found
 
 
 def run_regressions(profile: dict[str, Any], regression_ids: list[str], device: dict[str, Any],
                     run_state: dict[str, Any] | None = None) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
-    smoke = read_profile("a333-ota-smoke-v1")
-    requested = ["a333-ota-smoke-v1", *regression_ids]
+    smokes = smoke_profiles_for(profile["id"])
+    smoke_ids = {item["id"] for item in smokes}
+    if not smokes:
+        # 没有为该板子登记的冒烟 profile：内置冒烟仍要执行（boot completed + updater_result=pass），
+        # 用 ota-smoke-inline 记账，避免"静默跳过冒烟检查"。
+        inline_serial = device["serial"]
+        inline_snapshot = device_snapshot(device)
+        inline_evidence = collect_updater_evidence(inline_serial)
+        inline_passed = (inline_snapshot["boot_completed"].strip() == "true"
+                         and updater_reported_pass(inline_evidence))
+        results.append({
+            "id": "ota-smoke-inline",
+            "status": "PASS" if inline_passed else "FAIL",
+            "device": inline_serial,
+            "evidence": {"boot_completed": inline_snapshot["boot_completed"],
+                         "updater_result": captured(inline_evidence)},
+        })
+        smoke_ids = {"ota-smoke-inline"}
+    requested = [*(item["id"] for item in smokes), *regression_ids]
     for profile_id in dict.fromkeys(requested):
-        regression = smoke if profile_id == smoke["id"] else read_profile(profile_id)
+        if profile_id in smoke_ids:
+            regression = read_profile(profile_id) if profile_id != "ota-smoke-inline" else None
+            if regression is None:
+                continue
+        else:
+            regression = read_profile(profile_id)
         if profile["id"] not in regression.get("boards", []):
             raise Phase3Error(f"Regression profile {profile_id} is not allowed for {profile['id']}")
         serial = device["serial"]
@@ -1043,7 +1184,7 @@ def run_regressions(profile: dict[str, Any], regression_ids: list[str], device: 
             "device": serial,
             "evidence": {"boot_completed": snapshot["boot_completed"], "updater_result": captured(evidence)},
         })
-    declared = [result for result in results if result["id"] != "a333-ota-smoke-v1"]
+    declared = [result for result in results if result["id"] not in smoke_ids]
     if any(result["status"] == "FAIL" for result in results):
         status = "FAIL"
     elif not declared:
@@ -1225,6 +1366,98 @@ def mr_note_body(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+RESULT_SECTIONS = ("## 测试结果:", "## 测试结果截图:")
+
+
+def mr_result_sections(state: dict[str, Any]) -> dict[str, str]:
+    """用真实结果拼「测试结果 / 测试结果截图」两节正文（只这两节会被改写）。"""
+    phase3 = state.get("phase3", {})
+    attempts = [item for item in phase3.get("attempts") or [] if isinstance(item, dict)]
+    passed = [item for item in attempts if item.get("status") in ("passed", "already_on_target")]
+    result_lines: list[str] = []
+    for attempt in passed:
+        after = attempt.get("after") or {}
+        result_lines.append(f"- OTA `{attempt.get('serial')}`：`{attempt.get('status')}`"
+                            f"，设备版本 `{str(after.get('software_version', '')).strip()}`"
+                            f"，boot `{str(after.get('boot_completed', '')).strip()}`")
+        if attempt.get("verdict"):
+            result_lines.append(f"- 判据证据：`{attempt['verdict']}`")
+    regression = phase3.get("regression") or {}
+    if isinstance(regression, dict) and regression.get("results"):
+        result_lines.append(f"- 回归：`{regression.get('status')}`")
+        for item in regression.get("results") or []:
+            verdict = item.get("verdict") or {}
+            if verdict.get("total"):
+                result_lines.append(
+                    f"  - `{item.get('id')}`：{verdict.get('passed')}/{verdict.get('total')} 通过"
+                    f"，失败 {verdict.get('failed')}，按模块 "
+                    f"`{json.dumps(verdict.get('per_module_status') or {}, ensure_ascii=False)}`")
+            else:
+                result_lines.append(f"  - `{item.get('id')}`：`{item.get('status')}`")
+            for directory in (item.get("evidence") or {}).get("report_dirs") or []:
+                result_lines.append(f"    - 报告：`{directory}`")
+    if not result_lines:
+        result_lines.append("- 本次 run 未产出可用结果（见上方证据）。")
+    images = [str(item).strip() for item in phase3.get("evidence_images") or [] if str(item).strip()]
+    shot_lines = images or ["- 本次未上传回归截图。"]
+    return {"## 测试结果:": "\n".join(result_lines), "## 测试结果截图:": "\n".join(shot_lines)}
+
+
+def rewrite_sections(description: str, replacements: dict[str, str]) -> str:
+    """按二级标题整段替换；小节不存在时追加到末尾。其它内容原样保留。"""
+    lines = description.splitlines()
+    output: list[str] = []
+    index = 0
+    seen: set[str] = set()
+    while index < len(lines):
+        current = lines[index].strip()
+        if current in replacements:
+            output.append(current)
+            output.append("")
+            output.extend(replacements[current].splitlines())
+            seen.add(current)
+            index += 1
+            while index < len(lines) and not lines[index].startswith("## "):
+                index += 1
+            if index < len(lines):
+                output.append("")
+            continue
+        output.append(lines[index])
+        index += 1
+    for title, body in replacements.items():
+        if title in seen:
+            continue
+        output.extend(["", title, "", *body.splitlines()])
+    return "\n".join(output).strip() + "\n"
+
+
+def sync_mr_description(state: dict[str, Any]) -> dict[str, str]:
+    """把 MR 描述里的「测试结果 / 测试结果截图」两节换成真实结果。
+
+    编排器原来只写评论，描述里会一直留着「待 CI 构建 + OTA 后补」的占位。任何失败都只记账，
+    不阻断收口。
+    """
+    mr_iid = state.get("trigger", {}).get("mr_iid")
+    host = configured_value("GITLAB_HOST")
+    project = configured_value("GITLAB_PROJECT")
+    if not mr_iid or not host or not project:
+        return {"status": "not_configured"}
+    if not str(mr_iid).isdigit():
+        return {"status": "skipped", "detail": "MR iid is invalid"}
+    endpoint = f"projects/{quote(project, safe='')}/merge_requests/{mr_iid}"
+    try:
+        current = json.loads(run_command(["glab", "api", "--hostname", host, endpoint], timeout=60))
+        description = str(current.get("description") or "")
+        updated = rewrite_sections(description, mr_result_sections(state))
+        if updated.strip() == description.strip():
+            return {"status": "unchanged"}
+        run_command(["glab", "api", "--hostname", host, "-X", "PUT", endpoint, "-f", f"description={updated}"],
+                    timeout=60)
+        return {"status": "updated"}
+    except (OSError, subprocess.SubprocessError, Phase3Error, json.JSONDecodeError) as error:
+        return {"status": "failed", "detail": str(error)}
+
+
 def write_mr_note(state: dict[str, Any]) -> dict[str, str]:
     mr_iid = state.get("trigger", {}).get("mr_iid")
     host = configured_value("GITLAB_HOST")
@@ -1291,7 +1524,8 @@ def main() -> int:
         artifact, package = download_artifact(
             state, candidates, root / "artifacts" / args.run_id / "update.zip")
         preflight = local_preflight(package)
-        metadata = package_metadata(package, source_sha.get("package_target_version"))
+        declared_target = str(((profile.get("artifact") or {}).get("target_version") or "")).strip() or None
+        metadata = package_metadata(package, source_sha.get("package_target_version"), declared_target)
         sha_line = next((line for line in preflight.splitlines() if line.startswith("[SHA256]")), None)
         if sha_line is None:
             raise Phase3Error("OTA preflight did not produce a SHA-256")
@@ -1352,6 +1586,11 @@ def main() -> int:
             status = "passed" if regression["status"] == "PASS" else regression["status"].lower()
             result = finish_run(root, args.run_id, {"status": status, "finished_at": utc_now(), "source_sha": source_sha, "artifact_resolved": artifact, "package": package_state, "attempts": attempts, "regression": regression})
         result = record_mr_note(root, args.run_id, result)
+        # 描述里的「测试结果 / 测试结果截图」两节同步成真实结果：只写评论会让 MR 页面
+        # 一直停在「待 CI 构建 + OTA 后补」的占位（实测 2026-11-30）。失败只记账不阻断。
+        description_sync = sync_mr_description(result)
+        result = finish_run(root, args.run_id, {"mr_note": {**(result["phase3"].get("mr_note") or {}),
+                                                           "description": description_sync}})
         print(json.dumps({"phase": 3, "run_id": args.run_id, "status": result["phase3"]["status"], "state": str(run_path(root, args.run_id))}, ensure_ascii=False))
         return 0 if result["phase3"]["status"] in ("passed", "inconclusive") else 2
     except (JenkinsError, OSError, Phase3Error, StopIteration) as error:

@@ -90,6 +90,36 @@ python3 "{{SKILLS_DIR}}/openharmony-ci-orchestrator/scripts/attach_regression_ev
 
 **绝不**在这些情形下回退成自己触发 Jenkins 构建——那会绕过平台门禁的授权与产物一致性。
 
+## 首次接入某芯片：自己补齐 phase-3 profile（不要问用户）
+
+用户说「走闭环／走自动回归」就是授权，包含把新芯片接入自动 OTA+回归。缺 profile 时按下面三步自己补齐，
+**不要**回头问「人工刷还是自动 OTA」：
+
+1. **取门禁事实**（只读）：
+
+   ```bash
+   set -a; . ~/.config/openharmony-ci-orchestrator/jenkins.env; set +a
+   curl -s -u "$JENKINS_USER:$JENKINS_API_TOKEN" \
+     "$JENKINS_BASE_URL/job/OpenHarmony-V6.1-MR-<chip>/lastBuild/api/json?tree=actions%5Bparameters%5Bname,value%5D%5D" \
+     | python3 -c "import json,sys;[print(p['name'],'=',p.get('value')) for a in json.load(sys.stdin)['actions'] for p in (a.get('parameters') or [])]"
+   ```
+
+   取到 `DEVICE`（如 `rk3568_dsi_800x1280`）与 `MR_IID/SOURCE_SHA/TARGET_BRANCH` 参数名。
+
+2. **取设备事实**（`hdc -t <sn> shell`）：`param get const.product.name/model/brand`、
+   `cat /proc/device-tree/model`、`command -v write_updater`、`param get bootevent.boot.completed`。
+
+3. **写 3 份 profile**（放 `profiles/`，模板照抄 `rk3568-dh909-primary.json` / `rk3568-ota-smoke-v1.json`
+   / `xts-rerun-rk3568.json`）：
+   - `<board>.json`：`jenkins.job=OpenHarmony-V6.1-MR-<chip>`、`jenkins.devices=[<DEVICE>]`、设备池；
+     **不要**填 `artifact.target_version`（包内没有 softVersion 时由 updater 结果判定，见下条）；
+   - `<board>-ota-smoke-v1.json`：`kind=ota-smoke`、`boards=[<board>]`；
+   - `xts-rerun-<chip>.json`：`kind=xts-rerun`、`boards=[<board>]`、`runner_dir/config/modules`
+     （`runner_host=windows` 时必须给 `windows_python`）。
+
+   注意：OTA 通过的判据是 **updater `pass` + `boot_completed=true` + 无 `Version Check Fail`**，
+   目标版本串与 commitid 只是证据（`ota_verdict()`）；不要再手填版本号当门禁。
+
 ## 认证与安全
 
 - 只需要**只读**访问：GitLab 走已登录的 `glab`（token 在 `~/.config/glab-cli/config.yml`

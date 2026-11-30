@@ -215,7 +215,7 @@ python3 {{SKILLS_DIR}}/glab-mr-submit/scripts/create_glab_mr.py \
 ```
 
 5. 审查生成的分支、MR 标题、标准化 MR 描述、截图上传计划、指派人与精确暂存文件清单。Dry-run 绝不上传、提交、推送或创建 MR。
-6. 只有用户要求提交 MR 后才真实执行：
+6. 用户要求提交 MR（或已说「走闭环／走自动回归」——闭环授权覆盖创建 MR、推分支与后续 OTA）后真实执行：
 
 ```bash
 python3 {{SKILLS_DIR}}/glab-mr-submit/scripts/create_glab_mr.py \
