@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-02
+
+**a537 板级 profile 不再锁死单个产品。**
+
+### 修复
+
+- `profiles/a537-medical-edp-1920x1080-primary.json` 的 `jenkins.devices` 从只有
+  `a537_medical_edp_1920x1080` 扩为该 CPU 前缀下全部构建变体
+  （`a537_medical_edp_1920x1080` / `a537_dsi_1024x600` / `a537_medical_dsi_800x1280`），
+  `evidence_parameters.Openharmony_Devices` 同步。理由：白名单是**板级**许可，不是产品锁定；
+  门禁按 MR 描述或 diff 构出任一 a537 变体时，认领不该被 profile 挡下。
+- `hardware_compatibility` 仍只登记已实测的设备指纹（eDP 1920x1080），其余产品在补指纹前会被
+  硬件校验阻断——这是「没有可信映射就不自动刷机」的既有边界，与 a333 profile 一致。
+
+### 验证
+
+- `python3 -m unittest discover -s skills/openharmony-ci-orchestrator/tests`：119 项通过。
+
 ## [1.11.0] - 2026-12-02
 
 **门禁产品选择：CI 构建的包必须与冒烟设备同产品（A333/A537 同源但 DEVICE 不同）。**
