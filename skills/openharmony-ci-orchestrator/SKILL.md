@@ -147,7 +147,11 @@ python3 "{{SKILLS_DIR}}/openharmony-ci-orchestrator/scripts/attach_regression_ev
   只认领 `jenkins.devices` 白名单内的 `DEVICE`（`a333_medical_dsi_800x1280` /
   `a333_dsi_800x1280`，plan 与构建参数必须一致），
   且只下载门禁归档的 `openharmony_V6.1/out/ota/*.zip`（要求恰好一个命中）。
-- OTA 目标从 profile 登记的设备池中选择，按登记顺序检查在线设备；未登记设备不能自动刷写。
+- OTA 目标先在 profile 登记的设备池里按顺序选在线设备；**池里没有可用设备时退避**：扫描
+  `hdc list targets` 的在线设备，用 `hardware_compatibility` 的同一套硬件指纹（芯片/显示接口与模式/
+  内存/面板指纹/触摸）定位未登记的目标板，命中即用并在证据链里标 `selected_by=fallback`。
+  指纹不符绝不使用：仍有在线设备时 `Phase3Error` 大声失败（插错板子），一台都不在线才等待。
+  profile 写 `fallback_to_online_devices=false` 可关掉退避。
   若 profile 配置 `hardware_compatibility`，必须先用门禁实际 `DEVICE` 找到对应硬件映射，
   验证芯片、显示接口和模式、触控、内存与面板参数；未知映射或不匹配时阻断。
   面板指纹二选一：`panel_init_hex`（DSI，读 `/proc/device-tree/panel_0@0/panel-init-sequence`）

@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [1.11.2] - 2026-12-02
+
+**OTA 设备选择加退避：白名单没有可用设备时按硬件指纹在在线设备里定位。**
+
+### 新增
+
+- `phase3_runner.hardware_candidates()`：`profile.devices` 白名单全部离线或不匹配时，扫描
+  `hdc list targets` 的在线设备，用同一套硬件指纹（soc / 显示接口与模式 / dram / 面板指纹 / touch）
+  定位未登记的目标板；命中带 `fallback: true` 与 `role=fallback`，`attempts[].selected_by=fallback`，
+  stderr 打印 `WARN: ... selected by hardware fingerprint`。
+- `fallback_to_online_devices`（profile 字段，默认 `true`）：设为 `false` 可关闭退避；
+  `hardware_candidates(..., fallback=True/False)` 可用于显式覆盖。
+- 失败语义细分：**仍有在线设备但指纹都不匹配** → `Phase3Error`（插错板子，错误里逐台列出差异字段）；
+  **一台都不在线** → 返回空，调用方 `waiting_for_device` 等下一 tick（不烧重试预算）。
+
+### 验证
+
+- `openharmony-ci-orchestrator/tests` 124 项通过（新增：未登记板退避命中、退避设备进入
+  `selected_by`、错板拒用、`fallback_to_online_devices=false` 生效、无设备时等待）。
+
 ## [1.11.1] - 2026-12-02
 
 **a537 板级 profile 不再锁死单个产品。**

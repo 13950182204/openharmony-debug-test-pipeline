@@ -263,48 +263,58 @@ def panel_identity(serial: str, spec: dict[str, Any]) -> dict[str, str]:
     return {"panel_compatible": raw.strip()}
 
 
-def hardware_candidates(profile: dict[str, Any], state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Match live hardware to a trusted mapping for the gate-selected DEVICE."""
-    device_name = str((state.get("trigger") or {}).get("device") or "")
-    mapping = profile.get("hardware_compatibility") or {}
-    spec = mapping.get(device_name) if isinstance(mapping, dict) else None
-    required = ("soc", "display_connector", "display_mode", "dram_mb")
-    if not isinstance(spec, dict) or any(not isinstance(spec.get(k), str) or not spec[k] for k in required):
-        raise Phase3Error(f"No trusted hardware mapping for gate DEVICE {device_name!r}")
-    if not (spec.get("panel_init_hex") or spec.get("panel_compatible")):
-        raise Phase3Error(f"No trusted panel fingerprint for gate DEVICE {device_name!r}")
-    connector = spec["display_connector"]
-    if not re.fullmatch(r"card[0-9]+-(?:DSI|eDP|HDMI-A)-[0-9]+", connector):
-        raise Phase3Error("Invalid trusted display connector")
+def _hardware_evidence(serial: str, spec: dict[str, Any], connector: str):
+    """Read one device's hardware evidence plus its input device names."""
+    model = shell(serial, "cat /proc/device-tree/model").strip("\x00\r\n ")
+    status = shell(serial, f"cat /sys/class/drm/{connector}/status").strip()
+    modes = shell(serial, f"cat /sys/class/drm/{connector}/modes").splitlines()
+    inputs = shell(serial, "cat /proc/bus/input/devices")
+    cmdline = shell(serial, "cat /proc/cmdline")
+    dram = re.search(r"(?:^|\s)androidboot\.dramsize=(\d+)(?:\s|$)", cmdline)
+    panel = panel_identity(serial, spec)
+    evidence = {"soc": model, "display_connector": connector, "display_status": status,
+                "display_modes": [m.strip() for m in modes],
+                "touch_name": spec.get("touch_name"),
+                "dram_mb": dram.group(1) if dram else None}
+    evidence.update(panel)
+    touch_names = re.findall(r'^N: Name="([^"]+)"', inputs, re.MULTILINE)
+    return evidence, touch_names
+
+
+def _hardware_mismatch(evidence: dict[str, Any], touch_names: list[str],
+                       spec: dict[str, Any]) -> list[str]:
+    """Fields that disagree with the trusted mapping; empty list means a match."""
+    problems: list[str] = []
+    if evidence["soc"] != spec["soc"]:
+        problems.append(f"soc={evidence['soc']!r}")
+    if evidence["display_status"] != "connected":
+        problems.append(f"display={evidence['display_status']!r}")
+    if evidence["display_modes"] != [spec["display_mode"]]:
+        problems.append(f"modes={evidence['display_modes']}")
+    if evidence["dram_mb"] != spec["dram_mb"]:
+        problems.append(f"dram_mb={evidence['dram_mb']!r}")
+    if spec.get("panel_init_hex") and evidence.get("panel_init_hex") != spec["panel_init_hex"]:
+        problems.append("panel_init_hex")
+    if spec.get("panel_compatible") and evidence.get("panel_compatible") != spec["panel_compatible"]:
+        problems.append(f"panel_compatible={evidence.get('panel_compatible')!r}")
+    if spec.get("touch_name") and spec["touch_name"] not in touch_names:
+        problems.append("touch_name")
+    return problems
+
+
+def _scan_hardware(devices: list[dict[str, Any]], spec: dict[str, Any], connector: str,
+                   online: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     matched, rejected = [], []
-    online = listed_targets()
-    for registered in profile.get("devices", []):
+    for registered in devices:
         serial = registered.get("serial")
         if not serial or serial not in online:
             continue
         try:
-            model = shell(serial, "cat /proc/device-tree/model").strip("\x00\r\n ")
-            status = shell(serial, f"cat /sys/class/drm/{connector}/status").strip()
-            modes = shell(serial, f"cat /sys/class/drm/{connector}/modes").splitlines()
-            inputs = shell(serial, "cat /proc/bus/input/devices")
-            cmdline = shell(serial, "cat /proc/cmdline")
-            dram = re.search(r"(?:^|\s)androidboot\.dramsize=(\d+)(?:\s|$)", cmdline)
-            panel = panel_identity(serial, spec)
-            evidence = {"soc": model, "display_connector": connector, "display_status": status,
-                        "display_modes": [m.strip() for m in modes],
-                        "touch_name": spec.get("touch_name"),
-                        "dram_mb": dram.group(1) if dram else None}
-            evidence.update(panel)
-            touch_names = re.findall(r'^N: Name="([^"]+)"', inputs, re.MULTILINE)
-            if (model != spec["soc"] or status != "connected"
-                    or evidence["display_modes"] != [spec["display_mode"]]
-                    or evidence["dram_mb"] != spec["dram_mb"]
-                    or (spec.get("panel_init_hex")
-                        and evidence.get("panel_init_hex") != spec["panel_init_hex"])
-                    or (spec.get("panel_compatible")
-                        and evidence.get("panel_compatible") != spec["panel_compatible"])
-                    or (spec.get("touch_name") and spec["touch_name"] not in touch_names)):
-                rejected.append({"serial": serial, "hardware": evidence, "touch_names": touch_names})
+            evidence, touch_names = _hardware_evidence(serial, spec, connector)
+            problems = _hardware_mismatch(evidence, touch_names, spec)
+            if problems:
+                rejected.append({"serial": serial, "hardware": evidence,
+                                 "touch_names": touch_names, "mismatch": problems})
                 continue
             matched.append({**registered, "hardware": evidence})
         except (Phase3Error, OSError) as error:
@@ -312,9 +322,64 @@ def hardware_candidates(profile: dict[str, Any], state: dict[str, Any]) -> tuple
     return matched, rejected
 
 
-def select_device_candidates(profile: dict[str, Any], state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def hardware_candidates(profile: dict[str, Any], state: dict[str, Any], *,
+                        fallback: bool | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Match live hardware to the trusted mapping, falling back to unregistered targets.
+
+    白名单优先：`profile.devices` 里在线且指纹匹配的设备直接选中。白名单设备全部离线或指纹
+    不匹配时（用户口径 2026-12-02），扫描 `hdc list targets` 里**未登记**的在线设备并做同一套
+    硬件指纹比对——只有指纹完全一致才允许使用，绝不把"能连上"当成"就是这台板"。退避命中的
+    设备带 `fallback: true` 进入 OTA 证据链。
+
+    仍然一台都不匹配时区分两种情形：还有在线设备说明插错了板子，直接 `Phase3Error`
+    大声失败；一台都不在线说明设备还没回来，返回空列表让调用方等待下一个 tick。
+    `fallback` 可显式关闭（profile 的 `fallback_to_online_devices=false` 等效）。
+    """
+    device_name = str((state.get("trigger") or {}).get("device") or "")
+    mapping = profile.get("hardware_compatibility") or {}
+    spec = mapping.get(device_name) if isinstance(mapping, dict) else None
+    required = ("soc", "display_connector", "display_mode", "dram_mb")
+    if not isinstance(spec, dict) or any(not isinstance(spec.get(k), str) or not spec[k]
+                                         for k in required):
+        raise Phase3Error(f"No trusted hardware mapping for gate DEVICE {device_name!r}")
+    if not (spec.get("panel_init_hex") or spec.get("panel_compatible")):
+        raise Phase3Error(f"No trusted panel fingerprint for gate DEVICE {device_name!r}")
+    connector = spec["display_connector"]
+    if not re.fullmatch(r"card[0-9]+-(?:DSI|eDP|HDMI-A)-[0-9]+", connector):
+        raise Phase3Error("Invalid trusted display connector")
+    registered = [item for item in profile.get("devices", [])
+                  if isinstance(item, dict) and item.get("serial")]
+    online = listed_targets()
+    matched, rejected = _scan_hardware(registered, spec, connector, online)
+    if matched:
+        return matched, rejected
+    if fallback is None:
+        fallback = profile.get("fallback_to_online_devices", True) is not False
+    pool = {str(item["serial"]) for item in registered}
+    extras = [{"serial": serial, "role": "fallback", "fallback": True,
+               "note": "未在 profile 设备池登记；按硬件指纹定位"}
+              for serial in sorted(online - pool)]
+    if fallback and extras:
+        matched_extra, rejected_extra = _scan_hardware(extras, spec, connector, online)
+        rejected.extend(rejected_extra)
+        if matched_extra:
+            return matched_extra, rejected
+    if online:
+        details = "; ".join(
+            f"{item['serial']}: " + (", ".join(item["mismatch"]) if item.get("mismatch")
+                                     else str(item.get("error", "unreadable")))
+            for item in rejected) or "no registered device online"
+        raise Phase3Error(
+            f"No connected device matches gate DEVICE {device_name!r}; "
+            f"online={sorted(online)}, pool={sorted(pool)}; {details}")
+    return [], rejected
+
+
+def select_device_candidates(profile: dict[str, Any], state: dict[str, Any],
+                             *, fallback: bool | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if profile.get("hardware_compatibility"):
-        return hardware_candidates(profile, state)
+        return hardware_candidates(profile, state, fallback=fallback)
+    # 没有硬件映射的旧 profile 无法区分设备，只能按登记池执行。
     return profile["devices"], []
 
 
@@ -792,7 +857,8 @@ def perform_ota(device: dict[str, Any], package: Path, metadata: dict[str, Any],
                 source_sha: str) -> dict[str, Any]:
     serial = device["serial"]
     attempt: dict[str, Any] = {"role": device["role"], "serial": serial, "started_at": utc_now(),
-                               "hardware": device.get("hardware")}
+                               "hardware": device.get("hardware"),
+                               "selected_by": "fallback" if device.get("fallback") else "pool"}
     try:
         before = device_snapshot(device)
         require_device_ready(device, before)
@@ -1595,6 +1661,11 @@ def main() -> int:
         offline: list[dict[str, Any]] = []
         successful_device = None
         candidates, rejected = select_device_candidates(profile, state)
+        if candidates and candidates[0].get("fallback"):
+            # 退避命中：白名单里没有可用设备，用硬件指纹在未登记设备里定位到了目标板。
+            print(f"WARN: profile device pool had no match; using unregistered target "
+                  f"{candidates[0]['serial']} selected by hardware fingerprint",
+                  file=sys.stderr, flush=True)
         for device in candidates:
             # verify_source_sha() 返回的是证据 dict（requested/verified/package_target_version），
             # 这里必须传真正的 SHA 字符串，否则 commitid 门禁恒不成立（实测会无限循环）。

@@ -945,13 +945,93 @@ class XtsRerunTests(unittest.TestCase):
         def other_hardware(serial, command, **kwargs):
             if '/proc/cmdline' in command: return 'androidboot.dramsize=4096'
             return fake_shell('good', command, **kwargs)
+        # 在线但指纹不符 = 插错了板子：大声失败，并把差异字段说清楚（不再静默等待）。
         with mock.patch.object(runner, 'listed_targets', return_value={'different-memory'}), \
              mock.patch.object(runner, 'shell', side_effect=other_hardware):
-            matched, rejected = runner.hardware_candidates(profile, state)
-        self.assertEqual(matched, [])
-        self.assertEqual(rejected[0]['hardware']['dram_mb'], '4096')
+            with self.assertRaisesRegex(runner.Phase3Error, "No connected device matches") as caught:
+                runner.hardware_candidates(profile, state)
+        self.assertIn("dram_mb='4096'", str(caught.exception))
         with self.assertRaises(runner.Phase3Error):
             runner.hardware_candidates(profile, {'trigger': {'device': 'unknown'}})
+
+    def _a333_profile(self) -> dict:
+        return {"hardware_compatibility": {"a333_medical": {
+            "soc": "sun65iw1", "display_connector": "card0-DSI-1",
+            "display_mode": "800x1280", "touch_name": "gslX680", "dram_mb": "2048",
+            "panel_init_hex": "0520011105100129"}},
+            "devices": [{"serial": "pool-board", "role": "primary"}]}
+
+    @staticmethod
+    def _board_shell(serial: str, command: str, **kwargs) -> str:
+        if 'device-tree/model' in command:
+            return 'sun65iw1'
+        if '/status' in command:
+            return 'connected'
+        if '/modes' in command:
+            return '800x1280'
+        if '/proc/cmdline' in command:
+            return 'androidboot.dramsize=2048'
+        if 'panel-init-sequence' in command:
+            return '05 20 01 11 05 10 01 29'
+        return 'N: Name="gslX680"'
+
+    def test_fallback_locates_an_unregistered_online_board(self) -> None:
+        """白名单里的板子全不在线时，用硬件指纹在当前 hdc 设备里定位并标记 fallback。"""
+        profile = self._a333_profile()
+        state = {"trigger": {"device": "a333_medical"}}
+        with mock.patch.object(runner, 'listed_targets', return_value={'new-board'}), \
+             mock.patch.object(runner, 'shell', side_effect=self._board_shell):
+            matched, rejected = runner.hardware_candidates(profile, state)
+        self.assertEqual([item['serial'] for item in matched], ['new-board'])
+        self.assertTrue(matched[0]['fallback'])
+        self.assertEqual(matched[0]['role'], 'fallback')
+        self.assertEqual(rejected, [])
+
+    def test_fallback_is_reported_in_the_ota_attempt(self) -> None:
+        device = {"serial": "new-board", "role": "fallback", "fallback": True,
+                  "hardware": {"soc": "sun65iw1"}}
+        with mock.patch.object(runner, 'device_snapshot', side_effect=runner.Phase3Error("boom")):
+            attempt = runner.perform_ota(device, Path('/tmp/none.zip'), {},
+                                         {"artifact": {"source_version_property": "software_version"}},
+                                         "a" * 40)
+        self.assertEqual(attempt['selected_by'], 'fallback')
+        self.assertEqual(attempt['status'], 'failed')
+
+    def test_fallback_rejects_a_wrong_unregistered_board(self) -> None:
+        profile = self._a333_profile()
+        state = {"trigger": {"device": "a333_medical"}}
+
+        def wrong(serial, command, **kwargs):
+            if '/proc/cmdline' in command:
+                return 'androidboot.dramsize=4096'
+            return self._board_shell(serial, command, **kwargs)
+
+        with mock.patch.object(runner, 'listed_targets', return_value={'new-board'}), \
+             mock.patch.object(runner, 'shell', side_effect=wrong):
+            with self.assertRaisesRegex(runner.Phase3Error, "No connected device matches"):
+                runner.hardware_candidates(profile, state)
+
+    def test_fallback_can_be_disabled_by_profile(self) -> None:
+        profile = self._a333_profile()
+        profile["fallback_to_online_devices"] = False
+        state = {"trigger": {"device": "a333_medical"}}
+        with mock.patch.object(runner, 'listed_targets', return_value={'new-board'}), \
+             mock.patch.object(runner, 'shell', side_effect=self._board_shell):
+            with self.assertRaisesRegex(runner.Phase3Error, "No connected device matches"):
+                runner.hardware_candidates(profile, state)
+        # 显式 fallback=True 可覆盖 profile 里的关闭项（人工/调试用）。
+        with mock.patch.object(runner, 'listed_targets', return_value={'new-board'}), \
+             mock.patch.object(runner, 'shell', side_effect=self._board_shell):
+            matched, _ = runner.hardware_candidates(profile, state, fallback=True)
+        self.assertEqual([item['serial'] for item in matched], ['new-board'])
+
+    def test_no_online_device_waits_instead_of_failing(self) -> None:
+        profile = self._a333_profile()
+        with mock.patch.object(runner, 'listed_targets', return_value=set()):
+            matched, rejected = runner.hardware_candidates(
+                profile, {"trigger": {"device": "a333_medical"}})
+        self.assertEqual(matched, [])
+        self.assertEqual(rejected, [])
 
     def test_edp_profile_matches_on_panel_compatible(self) -> None:
         """eDP panels expose no panel-init-sequence; the profile pins `panel_compatible`."""
