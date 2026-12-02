@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [1.11.3] - 2026-12-02
+
+**退避机制的真机验证修复（1.11.2 的配套）。**
+
+### 修复
+
+- `_hardware_mismatch()`：显示模式比较改为去重后比较。实测 A537 的 `card0-eDP-1/modes`
+  返回两行相同的 `1920x1080`，精确列表比较会把**正确的**目标板判成不匹配，退避永远不命中。
+- `_hardware_evidence()`：接口不存在时 `status` 归一为 `absent`、`modes` 只保留 `NxM` 行。
+  hdc 会把 shell 的报错文本带回来（`/bin/sh: cat: ... No such file`），旧实现把它当状态与模式。
+- `panel_identity()`：`compatible` 读不到时按空处理，不再把报错文本当面板指纹。
+
+### 验证
+
+- 真机（`150100424a4e4234520765692807890d`）：白名单里放一台不存在的 serial，退避按指纹选中该板
+  （`role=fallback, fallback=True`）；同连的另一台板被正确拒绝，理由为
+  `display='absent', modes=[], dram_mb='2048', panel_compatible='', touch_name`。
+- `openharmony-ci-orchestrator/tests` 117 项通过。
+
 ## [1.11.2] - 2026-12-02
 
 **OTA 设备选择加退避：白名单没有可用设备时按硬件指纹在在线设备里定位。**

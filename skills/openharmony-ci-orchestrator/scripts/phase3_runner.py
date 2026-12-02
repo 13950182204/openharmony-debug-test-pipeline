@@ -260,14 +260,22 @@ def panel_identity(serial: str, spec: dict[str, Any]) -> dict[str, str]:
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+", node):
         raise Phase3Error("Invalid trusted panel node")
     raw = shell(serial, "tr -d '\\0' < /proc/device-tree/" + node + "/compatible", check=False)
-    return {"panel_compatible": raw.strip()}
+    value = raw.strip()
+    # 读不到时 hdc 会把 shell 的报错文本带回来（实测另一块板返回
+    # "/bin/sh: can't open ..."）；这种内容不能当指纹，按空处理。
+    return {"panel_compatible": value if re.fullmatch(r"[A-Za-z0-9._+-]+", value) else ""}
 
 
 def _hardware_evidence(serial: str, spec: dict[str, Any], connector: str):
     """Read one device's hardware evidence plus its input device names."""
     model = shell(serial, "cat /proc/device-tree/model").strip("\x00\r\n ")
     status = shell(serial, f"cat /sys/class/drm/{connector}/status").strip()
-    modes = shell(serial, f"cat /sys/class/drm/{connector}/modes").splitlines()
+    if "No such file" in status or not status:
+        # 该接口在这块板子上不存在；不要把它当成分辨率/状态文本。
+        status = "absent"
+    modes = [line.strip() for line in
+             shell(serial, f"cat /sys/class/drm/{connector}/modes").splitlines()
+             if re.fullmatch(r"[0-9]+x[0-9]+", line.strip())]
     inputs = shell(serial, "cat /proc/bus/input/devices")
     cmdline = shell(serial, "cat /proc/cmdline")
     dram = re.search(r"(?:^|\s)androidboot\.dramsize=(\d+)(?:\s|$)", cmdline)
@@ -289,7 +297,9 @@ def _hardware_mismatch(evidence: dict[str, Any], touch_names: list[str],
         problems.append(f"soc={evidence['soc']!r}")
     if evidence["display_status"] != "connected":
         problems.append(f"display={evidence['display_status']!r}")
-    if evidence["display_modes"] != [spec["display_mode"]]:
+    # 同一个模式可能出现多行（实测 A537 eDP：card0-eDP-1/modes 返回两行 1920x1080），
+    # 精确列表比较会把正确的板子判成不匹配。
+    if sorted(set(evidence["display_modes"])) != [spec["display_mode"]]:
         problems.append(f"modes={evidence['display_modes']}")
     if evidence["dram_mb"] != spec["dram_mb"]:
         problems.append(f"dram_mb={evidence['dram_mb']!r}")
