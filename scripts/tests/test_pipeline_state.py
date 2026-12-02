@@ -161,6 +161,31 @@ class StageGateTests(unittest.TestCase):
             "waiver", {"waiverRecords": [{"cases": "3"}]})
         self.assertTrue(any("cases" in error for error in errors))
 
+    # -- smoke（可选冒烟阶段）---------------------------------------------- #
+    def test_smoke_requires_evidence_but_never_blocks_mr(self) -> None:
+        errors = pipeline_state.check_advance(
+            self.state("fix", reportDir="/r"), "smoke", {}, force=False)
+        self.assertTrue(any("smokeEvidence" in error for error in errors), errors)
+        self.assertEqual(
+            pipeline_state.check_advance(
+                self.state("fix", reportDir="/r"),
+                "smoke",
+                {"smokeEvidence": {"serial": "150100424a4e4234520765692807890d",
+                                   "product": "a537_medical_edp_1920x1080",
+                                   "verdict": "PASS"}},
+                force=False), [])
+        # 没有冒烟设备的 MR 照旧能推进到 mr（smoke 是可选的）。
+        self.assertEqual(
+            pipeline_state.check_advance(self.state("fix", reportDir="/r"), "mr",
+                                        {"mrIid": 314}, force=False), [])
+
+    def test_smoke_is_between_waiver_and_mr(self) -> None:
+        order = list(pipeline_state.STAGE_ORDER)
+        self.assertLess(order.index("waiver"), order.index("smoke"))
+        self.assertLess(order.index("smoke"), order.index("mr"))
+        self.assertIn("smoke", pipeline_state.VALID_STAGES)
+        self.assertIn("smoke", pipeline_state.SOFT_STAGES)
+
     # -- 越级 --------------------------------------------------------------- #
     def test_cannot_jump_to_ota_without_report(self) -> None:
         errors = pipeline_state.check_advance(

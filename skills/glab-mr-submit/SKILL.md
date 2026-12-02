@@ -80,6 +80,26 @@ XTS/HATS/ACTS/DCTS/测试报告相关修复使用同样的标题语法：
 - 把每个 HATS/ACTS/DCTS 可执行体或测试 MODULE 视为独立提交单元。其直接测试修正单独一个 commit 与 MR；不要把多个模块名、改动测试文件或它们的通过证据合并进一个 MR。
 - 当一个不可避免的改动属于共享测试夹具而非单一 MODULE 时，单独提交一个以共享夹具为标题的 MR。不要与直接模块修复混在一起。在该 MR 中独立校验并记录每个受影响的 MODULE。
 
+### 验证设备与构建产品（MR 纪要三行）
+
+门禁要「构建的产品 = 冒烟/回归设备的产品」时，MR 描述末尾必须带这三行（缺省不写，保持向后兼容）：
+
+```text
+冒烟设备: 150100424a4e4234520765692807890d
+CI 回归设备: 150100424a4e4234520765692807890d
+构建产品: a537_medical_edp_1920x1080
+```
+
+- 由脚本生成，不手写：`--smoke-device <serial>`、`--regression-device <serial>`（缺省取冒烟设备）、
+  `--build-product <cpu>_<variant>`（可重复，最多 2 个）；有闭环状态文件时用
+  `--from-state ~/.dsh/pipeline-state.json` 从 `artifacts.smokeEvidence` 自动取值。
+- **`构建产品:` 是门禁的输入**：GitLab 把它注入 `CI_MERGE_REQUEST_DESCRIPTION`，Runner 的
+  `bridge.py` 解析后作为 `REQUESTED_DEVICES` 传给 `OpenHarmony-V6.1-MR-Gate`，决定构建哪个 `DEVICE`。
+  值必须是 `<cpu>_<variant>` 且是 MR 源码树里真实存在的 configs 目录，写错门禁直接失败。
+- 产品值用 `device_facts.py --serial <sn> --repo-dir <源码树>` 推出来，不要凭记忆写。
+- 这三行**不占** `具体:` 的 4 行/200 字额度（脚本会先剥离再校验），所以正文仍按三段写。
+- 非测试 MR 已有这三行时，脚本保留；显式参数覆盖描述里的旧值。
+
 ### 标签与里程碑
 
 `create_glab_mr.py` 把解析后的标签传给 `glab mr create --label`。可选的 `--milestone` 接受生效中的里程碑标题、全局 ID 或 IID。未提供时，脚本先用生成的源分支、再用标题/正文，与生效中的里程碑版本（如 `V1.2.0`）匹配；`v1.2.x` 可能匹配唯一的 `V1.2.*` 里程碑。无匹配、有歧义或冲突时保持里程碑未设置，不阻塞提交。仅当项目明确要求缺失匹配即失败时，才设置 `MILESTONE_REQUIRED=true`。

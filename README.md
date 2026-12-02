@@ -11,9 +11,13 @@ OpenHarmony「修改-调试-测试」闭环 DSH 插件：把测试报告一路�
 换会话、换机器都能接着上次继续；每个阶段对应一个可独立调用的 skill，也可以只跑其中一段。
 
 ```
-report ─→ triage ─┬─→ fix ─→ mr ─→ ci ─→ ota ─→ regression ─→ done   （产品/框架侧问题）
-                  └─→ waiver ─────────────────────────────────→ done   （测试侧问题，只交豁免资料）
+report ─→ triage ─┬─→ fix ─→ smoke(可选) ─→ mr ─→ ci ─→ ota ─→ regression ─→ done   （产品/框架侧问题）
+                  └─→ waiver ─────────────────────────────────────────────→ done   （测试侧问题，只交豁免资料）
 ```
+
+`smoke` 是可选阶段：在冒烟设备上验证本次改动，并用 `device_facts.py` 把「设备 → 门禁产品」固定下来。
+它登记的产品会写进 MR 纪要的 `构建产品:` 行，并成为 CI 认领的 `--expected-device`——**CI 构建的包必须
+与冒烟设备同产品**，不一致就 blocked，不会拿别的产品的包刷机。
 
 - **两条腿**：根因在产品/框架侧就走 `fix` 腿（要 MR、CI、OTA、回归）；根因在测试侧就走 `waiver` 腿，
   资料齐备即收口，不必碰 MR 与设备。
@@ -101,9 +105,13 @@ python3 scripts/pipeline_state.py reset            # 清空重来
    没登记时回归无从下手，只会得出 `INCONCLUSIVE`。
 2. 平台 CI 已出包（门禁构建产物：`update.zip` / `updater_full.zip`），且**没有超过 7 天**——
    过期后只能重跑平台流水线，本插件不会替你触发构建。
-3. 有一台和构建产物**同芯片**的在线设备。芯片按 job 后缀派生（`OpenHarmony-V6.1-MR-a333` → `a333`），
-   A333 与 A537 同源、共用 `-MR-a333`，不需要为 A537 单独配 profile；新芯片才要加 profile 与设备池。
+3. 有一台和构建产物**同产品**的在线设备。芯片按 job 后缀派生（`OpenHarmony-V6.1-MR-a333` → `a333`），
+   A333 与 A537 同源、共用 `-MR-a333` 作业，但 **DEVICE 不同**：a537 设备要用
+   `a537-medical-edp-1920x1080-primary` profile（`jenkins.device_prefixes` 放开 `a537_` 前缀），
+   其余变体沿用 `a333-2g-primary-standby` 或新增 profile。
 4. 有受信任的 phase-3 profile（负责下载/预检/OTA/回归），profile 里的设备序列号要与在线设备一致。
+5. 本轮「冒烟设备 = 构建产品」已固定：`device_facts.py` 推出 `product`，写进 MR 纪要的
+   `构建产品:` 行，再用 `observe --expected-device` 钉住。产品不一致时认领直接 blocked。
 
 **等构建**：MR 提交后不用守着。建一个 **DSH 定时任务**：首次在 **+2.5 小时**检查一次，
 没好就**每 30 分钟**再查，命令就是 `reconcile`；拿到构建成功后继续 OTA/回归，run 进终态后把该任务删掉。

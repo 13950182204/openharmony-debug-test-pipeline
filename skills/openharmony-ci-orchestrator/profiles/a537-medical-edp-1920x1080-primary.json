@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "id": "a537-medical-edp-1920x1080-primary",
+  "jenkins": {
+    "job": "OpenHarmony-V6.1-MR-a333",
+    "chip": "a333",
+    "device_prefixes": ["a333", "a537"],
+    "required_parameters": ["MR_IID", "SOURCE_SHA"],
+    "parameters": {
+      "MR_IID": [],
+      "SOURCE_SHA": [],
+      "TARGET_SHA": [],
+      "TARGET_BRANCH": []
+    },
+    "devices": ["a537_medical_edp_1920x1080"],
+    "evidence_parameters": {
+      "Openharmony_Devices": ["a537_medical_edp_1920x1080"],
+      "XTS_PRODUCT_NAME": ["DHong-A333-Development-Board"],
+      "XTS_PRODUCT_MODEL": ["76A"],
+      "XTS_PRODUCT_BRAND": ["DNAKE"],
+      "XTS_PRODUCT_MANUFACTURER": ["DHong"]
+    }
+  },
+  "artifact": {
+    "relative_path": "openharmony_V6.1/out/ota/*.zip",
+    "remote_path": "/data/updater/updater_full.zip",
+    "mode": "full",
+    "source_version_property": "software_version",
+    "preferred": [
+      "openharmony_V6.1/out/ota/update.zip",
+      "openharmony_V6.1/out/ota/updater_full.zip"
+    ]
+  },
+  "hardware_compatibility": {
+    "a537_medical_edp_1920x1080": {
+      "soc": "sun65iw1",
+      "display_connector": "card0-eDP-1",
+      "display_mode": "1920x1080",
+      "touch_name": "ILITEK ILITEK-TP",
+      "dram_mb": "4096",
+      "panel_compatible": "edp-general-panel"
+    }
+  },
+  "devices": [
+    {
+      "role": "primary",
+      "serial": "150100424a4e4234520765692807890d",
+      "product_name": "DHong-A333-Development-Board",
+      "product_model": "76A",
+      "device_tree_model": "sun65iw1",
+      "note": "A537 eDP 1920x1080；2026-12-02 实测 compatible=allwinner,a537 arm,sun65iw1p1、androidboot.dramsize=4096、触摸 ILITEK ILITEK-TP、edp_panel compatible=edp-general-panel"
+    }
+  ],
+  "reconnect_timeout_seconds": 900,
+  "poll_interval_seconds": 5
+}

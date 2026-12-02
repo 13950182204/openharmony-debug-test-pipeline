@@ -21,6 +21,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -929,7 +930,7 @@ class XtsRerunTests(unittest.TestCase):
             "panel_init_hex": "0520011105100129"}}}
         profile["devices"] = [{"serial": "good", "role": "primary"}, {"serial": "bad", "role": "standby"}, {"serial": "different-memory", "role": "standby"}]
         state = {"trigger": {"device": "a333_medical"}}
-        def fake_shell(serial, command):
+        def fake_shell(serial, command, **kwargs):
             if 'device-tree/model' in command: return 'sun65iw1'
             if '/status' in command: return 'connected'
             if '/modes' in command: return '800x1280' if serial == 'good' else '1920x1080'
@@ -941,9 +942,9 @@ class XtsRerunTests(unittest.TestCase):
             matched, rejected = runner.hardware_candidates(profile, state)
         self.assertEqual([item['serial'] for item in matched], ['good'])
         self.assertEqual([item['serial'] for item in rejected], ['bad'])
-        def other_hardware(serial, command):
+        def other_hardware(serial, command, **kwargs):
             if '/proc/cmdline' in command: return 'androidboot.dramsize=4096'
-            return fake_shell('good', command)
+            return fake_shell('good', command, **kwargs)
         with mock.patch.object(runner, 'listed_targets', return_value={'different-memory'}), \
              mock.patch.object(runner, 'shell', side_effect=other_hardware):
             matched, rejected = runner.hardware_candidates(profile, state)
@@ -951,6 +952,39 @@ class XtsRerunTests(unittest.TestCase):
         self.assertEqual(rejected[0]['hardware']['dram_mb'], '4096')
         with self.assertRaises(runner.Phase3Error):
             runner.hardware_candidates(profile, {'trigger': {'device': 'unknown'}})
+
+    def test_edp_profile_matches_on_panel_compatible(self) -> None:
+        """eDP panels expose no panel-init-sequence; the profile pins `panel_compatible`."""
+        profile = {"hardware_compatibility": {"a537_medical_edp_1920x1080": {
+            "soc": "sun65iw1", "display_connector": "card0-eDP-1",
+            "display_mode": "1920x1080", "touch_name": "ILITEK ILITEK-TP", "dram_mb": "4096",
+            "panel_compatible": "edp-general-panel"}},
+            "devices": [{"serial": "edp", "role": "primary"}, {"serial": "other-panel", "role": "standby"}]}
+        state = {"trigger": {"device": "a537_medical_edp_1920x1080"}}
+
+        def fake_shell(serial, command, **kwargs):
+            if 'device-tree/model' in command: return 'sun65iw1'
+            if '/status' in command: return 'connected'
+            if '/modes' in command: return '1920x1080'
+            if '/proc/cmdline' in command: return 'androidboot.dramsize=4096'
+            if 'edp_panel/compatible' in command:
+                return 'edp-general-panel' if serial == 'edp' else 'edp-other-panel'
+            if 'panel-init-sequence' in command: return ''
+            return 'N: Name="ILITEK ILITEK-TP"'
+
+        with mock.patch.object(runner, 'listed_targets', return_value={'edp', 'other-panel'}), \
+             mock.patch.object(runner, 'shell', side_effect=fake_shell):
+            matched, rejected = runner.hardware_candidates(profile, state)
+        self.assertEqual([item['serial'] for item in matched], ['edp'])
+        self.assertEqual(matched[0]['hardware']['panel_compatible'], 'edp-general-panel')
+        self.assertEqual([item['serial'] for item in rejected], ['other-panel'])
+
+    def test_profile_without_panel_fingerprint_is_rejected(self) -> None:
+        profile = {"hardware_compatibility": {"a537_medical_edp_1920x1080": {
+            "soc": "sun65iw1", "display_connector": "card0-eDP-1", "display_mode": "1920x1080",
+            "dram_mb": "4096"}}, "devices": [{"serial": "edp"}]}
+        with self.assertRaises(runner.Phase3Error):
+            runner.hardware_candidates(profile, {"trigger": {"device": "a537_medical_edp_1920x1080"}})
 
     def test_legacy_profile_keeps_registered_devices(self) -> None:
         devices = [{"serial": "registered", "role": "primary"}]
@@ -1750,6 +1784,83 @@ class RegressionEvidenceTests(unittest.TestCase):
             with mock.patch.object(runner, "run_command", lambda *a, **k: json.dumps({"url": "/uploads/x"})):
                 with self.assertRaises(runner.Phase3Error):
                     evidence.upload_image("gitlab.example", "group/project", source)
+
+
+class DeviceFamilyTests(unittest.TestCase):
+    """A333 and A537 share one chip job; the run must still pin one product."""
+
+    def test_profile_device_prefixes(self) -> None:
+        self.assertEqual(orchestrator.profile_device_prefixes({}, "a333"), ("a333",))
+        profile = {"jenkins": {"device_prefixes": ["a333", "a537", "a537"]}}
+        self.assertEqual(orchestrator.profile_device_prefixes(profile, "a333"),
+                         ("a333", "a537"))
+        for bad in ([], ["Bad-Name"], "a537"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(orchestrator.OrchestratorError):
+                    orchestrator.profile_device_prefixes({"jenkins": {"device_prefixes": bad}},
+                                                         "a333")
+
+    def test_device_prefix(self) -> None:
+        self.assertEqual(orchestrator.device_prefix("a537_medical_edp_1920x1080"), "a537")
+        self.assertEqual(orchestrator.device_prefix("rk3568_dsi_800x1280"), "rk3568")
+
+    def test_verify_claimed_device_accepts_family_prefix(self) -> None:
+        profile = {"jenkins": {"devices": ["a537_medical_edp_1920x1080"],
+                               "device_prefixes": ["a333", "a537"]}}
+        plan = {"devices": [{"chip": "a333", "device": "a537_medical_edp_1920x1080"}]}
+        self.assertEqual(
+            orchestrator.verify_claimed_device(
+                profile, "a333", plan, {"DEVICE": "a537_medical_edp_1920x1080"}),
+            "a537_medical_edp_1920x1080")
+
+    def test_verify_claimed_device_rejects_foreign_prefix_and_mismatch(self) -> None:
+        profile = {"jenkins": {"devices": ["a333_medical_dsi_800x1280"]}}
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "device family"):
+            orchestrator.verify_claimed_device(
+                profile, "a333", None, {"DEVICE": "a537_medical_edp_1920x1080"})
+        plan = {"devices": [{"chip": "a333", "device": "a333_medical_dsi_800x1280"}]}
+        family = {"jenkins": {"devices": ["a333_medical_dsi_800x1280", "a537_medical_edp_1920x1080"],
+                              "device_prefixes": ["a333", "a537"]}}
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "Gate plan selected"):
+            orchestrator.verify_claimed_device(
+                family, "a333", plan, {"DEVICE": "a537_medical_edp_1920x1080"})
+
+    def _observe_args(self, tmp: str, **overrides: object) -> SimpleNamespace:
+        values = dict(
+            state_dir=tmp, mode="observe", mr_iid="314", source_sha=GATE_SHA,
+            source_branch="cx/test", target_branch=TARGET_BRANCH,
+            base_url="http://127.0.0.1:8080", repo_dir=tmp, run_id=None,
+            phase3_profile="a537-medical-edp-1920x1080-primary", regression_profile=[],
+            agent_sandbox="danger-full-access", timeout_seconds=1, expected_device=None,
+            pipeline_state=None, dry_run=False,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_observe_persists_expected_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._observe_args(tmp, expected_device="a537_medical_edp_1920x1080")
+            root = orchestrator.state_directory(tmp)
+            orchestrator.ensure_state_directory(root)
+            with mock.patch.object(orchestrator, "refresh_gate_state",
+                                   return_value="gate_pending"):
+                state = orchestrator.create_run(root, args)
+            self.assertEqual(state["trigger"]["expected_device"], "a537_medical_edp_1920x1080")
+            self.assertEqual(state["trigger"]["chip"], "a333")
+
+    def test_observe_rejects_expected_device_outside_family(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._observe_args(tmp, expected_device="rk3568_dsi_800x1280")
+            root = orchestrator.state_directory(tmp)
+            orchestrator.ensure_state_directory(root)
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "device family"):
+                orchestrator.create_run(root, args)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._observe_args(tmp, expected_device="Bad-Name")
+            root = orchestrator.state_directory(tmp)
+            orchestrator.ensure_state_directory(root)
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "Invalid --expected-device"):
+                orchestrator.create_run(root, args)
 
 
 if __name__ == "__main__":

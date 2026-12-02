@@ -27,6 +27,34 @@ MR 提交/更新
 - 项目设置：`only_allow_merge_if_pipeline_succeeds=true`、禁止跳过流水线。
 - 门禁保留策略：构建 30 / 产物 10（产物 7 天）——过期后只能让平台重跑流水线。
 
+## 1.1 产品选择（2026-12-02 起）
+
+门禁构建哪个 `DEVICE`（= 哪个产品）由三处决定，优先级从高到低：
+
+1. **MR 描述里的 `构建产品:` 行**（别名 `验证产品` / `DEVICE`）——`bridge.py` 从 GitLab 注入的
+   `CI_MERGE_REQUEST_DESCRIPTION` 解析，经 `REQUESTED_DEVICES` 传给汇总门禁；
+2. **MR diff 触及的 configs 目录**——`device/board/seed/a333_newpines/bootloader/<cpu>/configs/<variant>/`
+   下仍存在的变体（`a333` 与 `a537` 各一份目录）；
+3. **芯片默认设备**——rk3568 `rk3568_dsi_800x1280`、a333 `a333_medical_dsi_800x1280`。
+
+A333 与 A537 是同源芯片，**共用一个芯片作业** `OpenHarmony-V6.1-MR-a333`：`DEVICE` 的前缀决定用
+哪份 bootloader 配置目录（a537 设备的典型值是 `a537_medical_edp_1920x1080`）。同一作业一次只构
+一个产品，所以一个 MR 不能同时请求 `a333_*` 与 `a537_*`；要同时验证两个产品就拆两次门禁。
+
+链路：
+
+```
+MR 描述 `构建产品: a537_medical_edp_1920x1080`
+  └─ GitLab CI 变量 CI_MERGE_REQUEST_DESCRIPTION
+       └─ Runner /opt/openharmony-mr-gate/bridge.py → REQUESTED_DEVICES
+            └─ job OpenHarmony-V6.1-MR-Gate（plan: checkout.py + routing.parse_requested）
+                 └─ gate-plan.json { devices:[{chip:a333, device:a537_medical_edp_1920x1080}], requested:{...} }
+                      └─ build job OpenHarmony-V6.1-MR-a333 DEVICE=a537_medical_edp_1920x1080
+```
+
+插件侧对应：`ci_orchestrator.py observe --expected-device <同一产品>`；门禁若构建了别的产品即
+`blocked(product_mismatch)`，不下载、不 OTA。
+
 ## 2. 本插件侧（零-token 轮询，仍成立）
 
 ```
@@ -90,5 +118,7 @@ token 消耗点唯一：阶段推进时由模型调用一次 `reconcile`（由 D
 
 ## 6. 其他待办
 
-- [ ] `OpenHarmony-V6.1-MR-a537` 作业已被生成，但门禁路由表只产出 rk3568/a333；
-      若将来接入 A537，需要新增对应 profile 与设备池。
+- [x] A537 接入（2026-12-02）：**不新增作业**，`OpenHarmony-V6.1-MR-a333` 通过 `DEVICE=a537_*`
+      构建 A537；已补 `a537-medical-edp-1920x1080-primary` / `a537-ota-smoke-v1` /
+      `xts-rerun-a333-a537` 三份 profile 与 `device_facts.py`（设备 → 产品推导）。
+- [ ] 门禁侧改动（jenkins-auto-build MR !5：产品请求 + 芯片族前缀）需要部署到 97.54 后才生效。

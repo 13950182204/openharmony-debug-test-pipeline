@@ -254,6 +254,33 @@ def profile_chip(profile: dict[str, Any]) -> str:
     return chip
 
 
+def profile_device_prefixes(profile: dict[str, Any], chip: str) -> tuple[str, ...]:
+    """CPU prefixes this profile may claim.
+
+    A333 and A537 are the same SoC family and share one Jenkins job, so a profile
+    for an A537 device must accept an `a537_*` DEVICE from the `a333` job. Profiles
+    without `jenkins.device_prefixes` stay pinned to their own chip prefix.
+    """
+    jenkins = profile.get("jenkins") or {}
+    raw = jenkins.get("device_prefixes")
+    if raw is None:
+        return (chip,)
+    if not isinstance(raw, list) or not raw:
+        raise OrchestratorError("Trusted profile jenkins.device_prefixes must be a non-empty list")
+    prefixes: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not DEVICE_PATTERN.fullmatch(item):
+            raise OrchestratorError(f"Trusted profile has an invalid device prefix: {item!r}")
+        if item not in prefixes:
+            prefixes.append(item)
+    return tuple(prefixes)
+
+
+def device_prefix(device: str) -> str:
+    """CPU prefix of a full DEVICE name (`a537_medical_edp_1920x1080` -> `a537`)."""
+    return device.split("_", 1)[0]
+
+
 def profile_artifact_pattern(profile: dict[str, Any]) -> str:
     artifact = profile.get("artifact") or {}
     pattern = artifact.get("relative_path") or DEFAULT_ARTIFACT_PATTERN
@@ -275,11 +302,13 @@ def profile_devices(profile: dict[str, Any]) -> tuple[str, ...]:
     if not isinstance(raw, list) or not raw:
         raise OrchestratorError("Trusted profile jenkins.devices must be a non-empty list")
     chip = profile_chip(profile)
-    prefix = f"{chip}_"
+    prefixes = profile_device_prefixes(profile, chip)
     devices: list[str] = []
     for item in raw:
-        if (not isinstance(item, str) or not DEVICE_PATTERN.fullmatch(item)
-                or not item.startswith(prefix) or len(item) <= len(prefix)):
+        if not isinstance(item, str) or not DEVICE_PATTERN.fullmatch(item):
+            raise OrchestratorError(f"Trusted profile has an invalid device: {item!r}")
+        prefix = device_prefix(item)
+        if prefix not in prefixes or len(item) <= len(prefix) + 1:
             raise OrchestratorError(f"Trusted profile has an invalid device: {item!r}")
         if item in devices:
             raise OrchestratorError(f"Trusted profile repeats a device: {item!r}")
@@ -560,12 +589,14 @@ def verify_claimed_device(profile: dict[str, Any], chip: str,
                           parameters: dict[str, str]) -> str | None:
     """Cross-check the gate plan, the chip build's DEVICE and the profile whitelist."""
     allowed = profile_devices(profile) if profile else ()
+    prefixes = profile_device_prefixes(profile, chip) if profile else (chip,)
     actual = parameters.get("DEVICE")
     if actual is not None:
         actual = str(actual)
-        if not DEVICE_PATTERN.fullmatch(actual) or not actual.startswith(f"{chip}_"):
+        if not DEVICE_PATTERN.fullmatch(actual) or device_prefix(actual) not in prefixes:
             raise OrchestratorError(
-                f"Chip build reports an invalid DEVICE for {chip!r}: {actual!r}")
+                f"Chip build reports a DEVICE outside the {chip!r} device family "
+                f"{list(prefixes)}: {actual!r}")
     planned = plan_devices(plan, chip)
     if len(planned) > 1:
         raise OrchestratorError(
@@ -637,6 +668,14 @@ def adopt_gate_build(root: Path, state: dict[str, Any], opener: Any, headers: di
     except JenkinsError as error:
         raise OrchestratorError(read_error_hint(error)) from error
     device = verify_claimed_device(profile, chip, plan, chip_build["parameters"])
+    expected = (trigger.get("expected_device") or "").strip()
+    if expected and device != expected:
+        add_event(state, "product_mismatch",
+                  f"Gate built {device!r} for {chip} but this run requires {expected!r}; "
+                  "add '构建产品: " + expected + "' to the MR description and rerun the "
+                  "platform pipeline instead of OTA-ing another product")
+        raise OrchestratorError(
+            f"Gate built {device!r} but this run requires {expected!r} (product_mismatch)")
     artifacts, artifact_error = collect_build_artifacts(
         opener, chip_build["url"], headers, timeout
     )
@@ -683,6 +722,15 @@ def create_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         )
     profile = profile_record(args.phase3_profile)
     chip = profile_chip(profile) if profile else DEFAULT_CHIP
+    expected_device = (getattr(args, "expected_device", None) or "").strip()
+    if expected_device:
+        if not DEVICE_PATTERN.fullmatch(expected_device):
+            raise OrchestratorError(f"Invalid --expected-device: {expected_device!r}")
+        prefixes = profile_device_prefixes(profile, chip) if profile else (chip,)
+        if device_prefix(expected_device) not in prefixes:
+            raise OrchestratorError(
+                f"--expected-device {expected_device!r} is outside the {chip!r} device family "
+                f"{list(prefixes)}")
     repo_dir = absolute_directory(args.repo_dir, "repo-dir")
     run_id = args.run_id or new_run_id()
     path = run_path(root, run_id)
@@ -705,6 +753,7 @@ def create_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
             "target_branch": args.target_branch or "",
             "mr_iid": str(args.mr_iid),
             "chip": chip,
+            "expected_device": expected_device or None,
             "parameters": {},
             "queue_url": None,
             "build_number": None,
@@ -1225,6 +1274,11 @@ def add_run_options(parser: argparse.ArgumentParser, *, profile_help: str) -> No
         default="read-only",
     )
     parser.add_argument("--phase3-profile", help=profile_help)
+    parser.add_argument(
+        "--expected-device",
+        help="DEVICE the platform gate must have built (<cpu>_<variant>); a different product "
+             "blocks the run instead of OTA-ing a package for another device",
+    )
     parser.add_argument(
         "--regression-profile", action="append", default=[],
         help="Trusted regression profile to run after OTA; repeat for multiple profiles.",

@@ -37,6 +37,13 @@ DEFAULT_MAX_BODY_LINES = 4
 DEFAULT_MAX_BODY_CHARS = 200
 DEFAULT_MAX_TEST_BODY_LINES = 25
 DEFAULT_MAX_TEST_BODY_CHARS = 2000
+# MR 纪要的「验证设备/构建产品」块：门禁 bridge.py 解析 `构建产品:` 行决定构建哪个 DEVICE，
+# 所以这三行是契约，不是自由文本；它们不占 `具体:` 的 4 行/200 字额度。
+VERIFICATION_LABELS = ("冒烟设备", "CI 回归设备", "构建产品")
+VERIFICATION_LINE = re.compile(r"\s*(冒烟设备|CI 回归设备|构建产品)\s*[:：]\s*(.*?)\s*")
+DEVICE_NAME = re.compile(r"[a-z0-9]+_[a-z0-9][a-z0-9_]*\Z")
+SERIAL_NAME = re.compile(r"[0-9A-Za-z]{8,64}\Z")
+MAX_BUILD_PRODUCTS = 2
 
 
 class MrError(Exception):
@@ -170,6 +177,73 @@ def resolve_labels(title_info, values):
         if label not in labels:
             labels.append(label)
     return labels
+
+
+def split_verification_block(body):
+    """Split the machine-readable device/product lines out of the commit body.
+
+    Returns (core_body, [(label, value), ...]). Keeping them out of the core body means
+    the 4-line / 200-char detail budget still applies to the real explanation.
+    """
+    core, block = [], []
+    for line in body.splitlines():
+        match = VERIFICATION_LINE.fullmatch(line)
+        if match:
+            block.append((match.group(1), match.group(2)))
+        else:
+            core.append(line)
+    return "\n".join(core).rstrip(), block
+
+
+def verification_from_state(path):
+    """Read the smoke device and product registered by the pipeline `smoke` stage."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise MrError(f"--from-state is not a readable pipeline state JSON: {path}") from error
+    evidence = (data.get("artifacts") or {}).get("smokeEvidence") or {}
+    if not isinstance(evidence, dict):
+        raise MrError("--from-state artifacts.smokeEvidence must be an object")
+    return (str(evidence.get("serial") or "").strip(),
+            str(evidence.get("product") or "").strip())
+
+
+def resolve_verification(args, existing):
+    """Merge CLI/state values with what the message already declares, then emit 3 lines."""
+    smoke = (getattr(args, "smoke_device", "") or "").strip()
+    regression = (getattr(args, "regression_device", "") or "").strip()
+    products = [item.strip() for item in (getattr(args, "build_product", None) or []) if item.strip()]
+    state_path = getattr(args, "from_state", None)
+    if state_path:
+        state_smoke, state_product = verification_from_state(state_path)
+        smoke = smoke or state_smoke
+        if state_product and state_product not in products:
+            products.insert(0, state_product)
+    declared = {label: value for label, value in existing}
+    smoke = smoke or declared.get("冒烟设备", "")
+    regression = regression or declared.get("CI 回归设备", "")
+    if not products and declared.get("构建产品"):
+        products = [item.strip() for item in declared["构建产品"].split(",") if item.strip()]
+    regression = regression or smoke
+    if not (smoke or regression or products):
+        return []
+    if smoke and not SERIAL_NAME.fullmatch(smoke):
+        raise MrError(f"--smoke-device must be an hdc serial: {smoke!r}")
+    if regression and not SERIAL_NAME.fullmatch(regression):
+        raise MrError(f"--regression-device must be an hdc serial: {regression!r}")
+    if len(products) > MAX_BUILD_PRODUCTS:
+        raise MrError(f"At most {MAX_BUILD_PRODUCTS} build products are supported: {products}")
+    for product in products:
+        if not DEVICE_NAME.fullmatch(product):
+            raise MrError(f"--build-product must look like <cpu>_<variant>: {product!r}")
+    lines = []
+    if smoke:
+        lines.append("冒烟设备: " + smoke)
+    if regression:
+        lines.append("CI 回归设备: " + regression)
+    if products:
+        lines.append("构建产品: " + ", ".join(products))
+    return lines
 
 
 def section_body(body, heading):
@@ -928,10 +1002,14 @@ def execute(args):
 
     files = normalize_files(repo, args.files)
     subject, body, message = parse_message(args.message_file)
+    body, declared_verification = split_verification_block(body)
+    verification = resolve_verification(args, declared_verification)
+    if verification:
+        body = body.rstrip() + "\n\n" + "\n".join(verification)
     ensure_screenshot_files(screenshot_paths)
     title_info = parse_title(subject)
     related = validate_message(subject, body, files, screenshot_paths)
-    validate_message_size(subject, body, related, args)
+    validate_message_size(subject, split_verification_block(body)[0], related, args)
     review_snippet = extract_review_summary(args.from_review) if args.from_review else None
     labels = resolve_labels(title_info, args.label or prefs.get("labels") or None)
     ensure_only_files_changed(repo, files)
@@ -1004,7 +1082,7 @@ def execute(args):
     screenshot_links = upload_screenshots(repo, remote, hostname, screenshot_paths) if screenshot_paths else []
     body = append_screenshot_links(body, screenshot_links)
     validate_message(subject, body, files, screenshot_paths)
-    validate_message_size(subject, body, True, args)
+    validate_message_size(subject, split_verification_block(body)[0], True, args)
     final_message = f"{subject}\n\n{body}\n"
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, prefix="glab-mr-message-", suffix=".txt") as message_file:
         message_file.write(final_message)
@@ -1045,6 +1123,10 @@ def main():
     parser.add_argument("--max-test-body-lines", type=int, default=DEFAULT_MAX_TEST_BODY_LINES, help="Max content lines of a test-record MR body")
     parser.add_argument("--max-test-body-chars", type=int, default=DEFAULT_MAX_TEST_BODY_CHARS, help="Max content chars of a test-record MR body")
     parser.add_argument("--from-review", help="Path to /ponytail-review output; prints its '这次改动做了什么' snippet as a cross-check before composing the body")
+    parser.add_argument("--smoke-device", help="hdc serial of the DUT used for the pre-MR smoke run (MR 纪要 '冒烟设备:')")
+    parser.add_argument("--regression-device", help="hdc serial of the DUT used for the CI regression; defaults to --smoke-device")
+    parser.add_argument("--build-product", action="append", help="Gate build product <cpu>_<variant> (MR 纪要 '构建产品:'); repeat for at most two chips")
+    parser.add_argument("--from-state", help="Pipeline state JSON; takes smoke serial/product from artifacts.smokeEvidence")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print actions without mutating git or GitLab")
     args = parser.parse_args()
     try:

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "xts-rerun-a333-a537",
+  "boards": [
+    "a333-2g-primary-standby",
+    "a537-medical-edp-1920x1080-primary"
+  ],
+  "kind": "xts-rerun",
+  "description": "A333 与 A537 同源芯片共用一份回归 profile：OTA 成功后重跑本次分诊列出的测试项。modules 留空，由 pipeline state 的 failedModules/artifacts 推导。",
+  "runner_dir": "/mnt/d/ohos/XTS6.1/testcase/acts",
+  "action": "run",
+  "task": "acts",
+  "config": "config/user_config.dsh-auto.xml",
+  "modules": [],
+  "timeout_seconds": 3600,
+  "pass_criteria": [
+    "请求的每个测试项都有结果记录（没跑到 ≠ 通过）",
+    "所有用例 result=true",
+    "任一用例失败即 FAIL；一个都没跑成记 INCONCLUSIVE"
+  ],
+  "notes": [
+    "modules 为空时按 pipeline state 的 failedModules 推导；分诊阶段务必登记",
+    "-sn 由 phase-3 runner 按 DUT serial 覆盖，配置文件里的 <sn> 不生效",
+    "xdevice 必须在 Windows 侧执行（WSL 连不到 Windows hdc 服务的 8710）"
+  ],
+  "runner_host": "windows",
+  "windows_python": "C:\\Users\\super_JunieR\\AppData\\Local\\Programs\\Python\\Python38\\python.exe",
+  "session_root": "/mnt/d/ohos/XTS6.1/testcase/acts/reports/ci"
+}

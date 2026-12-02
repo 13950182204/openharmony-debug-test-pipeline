@@ -4,6 +4,44 @@
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-02
+
+**门禁产品选择：CI 构建的包必须与冒烟设备同产品（A333/A537 同源但 DEVICE 不同）。**
+
+### 新增
+
+- `skills/openharmony-ci-orchestrator/scripts/device_facts.py`：只读推导「在线设备 → 门禁产品」
+  （`compatible` 取 CPU、`/sys/class/drm` 取接口与分辨率、`/proc/cmdline` 取内存、
+  `device-tree` 取面板指纹，再对 `bootloader/<cpu>/configs/` 枚举候选）。多候选时要求
+  `--product`，不猜。实测 A537 eDP 板输出 `a537_medical_edp_1920x1080`。
+- `smoke` 阶段（可选）：在冒烟设备上验证后 `set smoke '{"smokeEvidence": {...}}'`，
+  登记 serial + product + verdict；它是 MR 纪要 `构建产品:` 与 CI 认领 `--expected-device`
+  的共同来源。`SOFT_STAGES` 保证没有冒烟设备的 MR 不被阻塞。
+- profiles：`a537-medical-edp-1920x1080-primary`（作业 `OpenHarmony-V6.1-MR-a333`，
+  `jenkins.device_prefixes=["a333","a537"]`）、`a537-ota-smoke-v1`、`xts-rerun-a333-a537`。
+- `ci_orchestrator.py observe --expected-device`：钉住本轮唯一接受的产品；门禁构建了别的产品
+  即 `blocked(product_mismatch)`，不下载、不 OTA。
+- `glab-mr-submit`：`--smoke-device` / `--regression-device` / `--build-product` / `--from-state`
+  生成 MR 纪要三行（`冒烟设备:` / `CI 回归设备:` / `构建产品:`）；三行不占 `具体:` 的 4 行/200 字额度，
+  且 `构建产品:` 是门禁 `bridge.py` 的输入。
+
+### 修复
+
+- `phase3_runner.py` 的 `hardware_candidates()`：面板指纹从「必需 `panel_init_hex`」改为
+  「`panel_init_hex`（DSI）或 `panel_compatible`（eDP，读 `/proc/device-tree/edp_panel/compatible`）
+  二选一」，`touch_name` 改为可选。eDP 面板没有 `panel-init-sequence`，旧实现会把正确的 A537
+  设备判成不匹配并阻断 OTA。
+- `profile_devices()` 与 `verify_claimed_device()`：设备前缀校验改为按
+  `jenkins.device_prefixes`（缺省仍是本芯片），否则 a333 作业产出的 `a537_*` 会被自己拦下。
+
+### 验证
+
+- Python：`scripts/tests` 72 项、`openharmony-ci-orchestrator/tests` 119 项、
+  `glab-mr-submit/tests` 21 项全通过；`pnpm test`（vitest）46 项通过。
+- 实机：`device_facts.py --serial 150100424a4e4234520765692807890d --repo-dir v6.1`
+  输出 `product=a537_medical_edp_1920x1080`、`panel_compatible=edp-general-panel`。
+- 门禁侧配套改动在 `jenkins-auto-build` 仓库（MR !5），部署后生效。
+
 ## [1.10.1] - 2026-11-10
 
 **发布后自审的修补：脚本错误码统一、文档口径与参数修正。**

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "a537-ota-smoke-v1",
+  "boards": ["a537-medical-edp-1920x1080-primary"],
+  "kind": "ota-smoke",
+  "description": "Checks the A537 updater result and completed normal boot after a verified OTA.",
+  "pass_criteria": ["bootevent.boot.completed=true", "updater_result=pass"]
+}

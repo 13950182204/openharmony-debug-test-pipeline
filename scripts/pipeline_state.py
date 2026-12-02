@@ -34,15 +34,19 @@ DEFAULT_FILE = Path.home() / ".dsh" / "pipeline-state.json"
 TOKEN_CACHE = Path.home() / ".dsh" / "storages" / "session_projcache.json"
 
 VALID_STAGES = {
-    "report", "triage", "fix", "waiver", "mr", "ci", "ota", "regression", "done", "reset",
+    "report", "triage", "fix", "waiver", "smoke", "mr", "ci", "ota", "regression", "done",
+    "reset",
 }
 
 # 阶段推进契约：脚本与 skill 正文共用这一份，避免「正文写了、脚本不认」。waiver 曾如此：
 # 闭环 skill 正文 3b 要求把结论写成 stage=waiver，而 VALID_STAGES 里没有它，执行必被拒。
-STAGE_ORDER = ("report", "triage", "fix", "waiver", "mr", "ci", "ota", "regression", "done")
+STAGE_ORDER = ("report", "triage", "fix", "waiver", "smoke", "mr", "ci", "ota", "regression",
+               "done")
 # 分支：triage 之后 fix 与 waiver 是**两条腿**（同一轮里允许两条腿都有条目，
 # 阶段指针只记录最前一次推进，条目归属由 artifacts 表达）。
 BRANCH_STAGES = ("fix", "waiver")
+# 可选阶段：没有冒烟设备的 MR 不能被 smoke 阻塞，但一旦登记就必须带产物。
+SOFT_STAGES = ("smoke",)
 # 回退白名单：回归失败回 fix、重新分诊回 triage、换报告回 report；其余回退需 --force。
 BACKTRACKS = {
     "triage": STAGE_ORDER,
@@ -53,6 +57,7 @@ BACKTRACKS = {
 STAGE_REQUIRED = {
     "report": ("reportDir",),
     "waiver": ("waiverRecords",),
+    "smoke": ("smokeEvidence",),
     "mr": ("mrIid",),
     "ci": ("jenkinsBuildNumber", "gateBuildUrl", "pipelineId"),
     "ota": ("otaResult", "otaSerial"),
@@ -304,7 +309,7 @@ def check_advance(state: dict, stage: str, artifacts: dict, force: bool) -> list
         # fix 与 waiver 是并行的两条腿，任一登记即可，故不参与该校验。
         for earlier in STAGE_ORDER[:stage_index(stage)]:
             keys = STAGE_REQUIRED.get(earlier)
-            if not keys or earlier in BRANCH_STAGES:
+            if not keys or earlier in BRANCH_STAGES or earlier in SOFT_STAGES:
                 continue
             if not any(merged.get(key) for key in keys):
                 errors.append(f"不能跳到 {stage}：前序阶段 {earlier} 未登记"
@@ -427,7 +432,7 @@ def main(argv: list[str]) -> int:
 
     p_set = sub.add_parser("set", help="设置阶段并合并产物")
     with_file(p_set)
-    p_set.add_argument("stage", help="阶段名（report/triage/fix/waiver/mr/ci/ota/regression/done）")
+    p_set.add_argument("stage", help="阶段名（report/triage/fix/waiver/smoke/mr/ci/ota/regression/done）")
     p_set.add_argument("artifacts_json", help="产物 JSON 对象，如 '{\"mrIid\": 168}'")
     p_set.add_argument("--force", action="store_true",
                        help="越过空转/回退校验（done 判据不可越过）")

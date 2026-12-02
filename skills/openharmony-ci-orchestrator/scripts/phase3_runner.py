@@ -245,14 +245,34 @@ def shell(serial: str, command: str, timeout: int = 60, check: bool = True) -> s
     return hdc(serial, "shell", command, timeout=timeout, check=check)
 
 
+def panel_identity(serial: str, spec: dict[str, Any]) -> dict[str, str]:
+    """Read the trusted panel identity: a DSI init sequence or an eDP compatible string.
+
+    DSI panels expose /proc/device-tree/panel_0@0/panel-init-sequence. eDP panels do not:
+    they expose /proc/device-tree/<panel_node>/compatible instead, so a profile may pin
+    either fingerprint. Reading the missing one would reject a correct device.
+    """
+    if spec.get("panel_init_hex"):
+        raw = shell(serial, "od -An -tx1 /proc/device-tree/panel_0@0/panel-init-sequence",
+                    check=False)
+        return {"panel_init_hex": "".join(raw.split()).lower()}
+    node = spec.get("panel_node") or "edp_panel"
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", node):
+        raise Phase3Error("Invalid trusted panel node")
+    raw = shell(serial, "tr -d '\\0' < /proc/device-tree/" + node + "/compatible", check=False)
+    return {"panel_compatible": raw.strip()}
+
+
 def hardware_candidates(profile: dict[str, Any], state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Match live hardware to a trusted mapping for the gate-selected DEVICE."""
     device_name = str((state.get("trigger") or {}).get("device") or "")
     mapping = profile.get("hardware_compatibility") or {}
     spec = mapping.get(device_name) if isinstance(mapping, dict) else None
-    required = ("soc", "display_connector", "display_mode", "touch_name", "dram_mb", "panel_init_hex")
+    required = ("soc", "display_connector", "display_mode", "dram_mb")
     if not isinstance(spec, dict) or any(not isinstance(spec.get(k), str) or not spec[k] for k in required):
         raise Phase3Error(f"No trusted hardware mapping for gate DEVICE {device_name!r}")
+    if not (spec.get("panel_init_hex") or spec.get("panel_compatible")):
+        raise Phase3Error(f"No trusted panel fingerprint for gate DEVICE {device_name!r}")
     connector = spec["display_connector"]
     if not re.fullmatch(r"card[0-9]+-(?:DSI|eDP|HDMI-A)-[0-9]+", connector):
         raise Phase3Error("Invalid trusted display connector")
@@ -269,16 +289,21 @@ def hardware_candidates(profile: dict[str, Any], state: dict[str, Any]) -> tuple
             inputs = shell(serial, "cat /proc/bus/input/devices")
             cmdline = shell(serial, "cat /proc/cmdline")
             dram = re.search(r"(?:^|\s)androidboot\.dramsize=(\d+)(?:\s|$)", cmdline)
-            panel = shell(serial, "od -An -tx1 /proc/device-tree/panel_0@0/panel-init-sequence")
-            panel_hex = "".join(panel.split()).lower()
+            panel = panel_identity(serial, spec)
             evidence = {"soc": model, "display_connector": connector, "display_status": status,
-                        "display_modes": [m.strip() for m in modes], "touch_name": spec["touch_name"],
-                        "dram_mb": dram.group(1) if dram else None, "panel_init_hex": panel_hex}
+                        "display_modes": [m.strip() for m in modes],
+                        "touch_name": spec.get("touch_name"),
+                        "dram_mb": dram.group(1) if dram else None}
+            evidence.update(panel)
             touch_names = re.findall(r'^N: Name="([^"]+)"', inputs, re.MULTILINE)
-            if (model != spec["soc"] or status != "connected" or evidence["display_modes"] != [spec["display_mode"]]
+            if (model != spec["soc"] or status != "connected"
+                    or evidence["display_modes"] != [spec["display_mode"]]
                     or evidence["dram_mb"] != spec["dram_mb"]
-                    or panel_hex != spec["panel_init_hex"]
-                    or spec["touch_name"] not in touch_names):
+                    or (spec.get("panel_init_hex")
+                        and evidence.get("panel_init_hex") != spec["panel_init_hex"])
+                    or (spec.get("panel_compatible")
+                        and evidence.get("panel_compatible") != spec["panel_compatible"])
+                    or (spec.get("touch_name") and spec["touch_name"] not in touch_names)):
                 rejected.append({"serial": serial, "hardware": evidence, "touch_names": touch_names})
                 continue
             matched.append({**registered, "hardware": evidence})

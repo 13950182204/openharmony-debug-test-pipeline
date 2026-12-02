@@ -6,7 +6,7 @@ import type { Config } from './config.ts'
 import { resolveModelPaths } from './wsl-paths.ts'
 
 /**
- * 闭环编排 skill：把五个模块 skill 串成「修改-调试-测试」八阶段状态机。
+ * 闭环编排 skill：把五个模块 skill 串成「修改-调试-测试」九阶段状态机（含可选冒烟）。
  * 任意阶段可单独进入（模块化）；阶段产物通过流水线状态文件传递。
  */
 export const LOOP_SKILL_NAME = 'openharmony-debug-loop'
@@ -68,13 +68,17 @@ export function buildLoopSkill(config: Config, root: string = packageRoot()): Sk
 
 2. 只有根因确实落在产品/框架/服务/驱动侧时，才进入 fix 阶段改代码，并继续走 MR/CI/OTA/回归闭环。
 
-## 八阶段状态机
+## 九阶段状态机（smoke 为可选阶段）
 
 阶段顺序: report → triage → 之后分两条腿（按规则 1 二选一）：
 
-- **fix 腿**（根因在产品/框架侧）: fix → mr → ci → ota → regression → done
+- **fix 腿**（根因在产品/框架侧）: fix → **smoke（可选）** → mr → ci → ota → regression → done
 - **waiver 腿**（根因在测试侧）: waiver → done（豁免资料齐备即收口；平台提交归 skill
   \`openharmony-waiver-draft\` / \`ohos-xts-auto-reporter\`）
+
+smoke 是**可选**阶段：没有冒烟设备（例如纯 RK3568 改动只有 CI 设备）时可跳过，它也不替代
+regression。一旦登记，就必须带 \`smokeEvidence\`，并成为 MR 描述 \`构建产品:\` 行与 ci 阶段
+\`--expected-device\` 的来源——这是「CI 构建的产品与冒烟设备同产品」的唯一数据通路。
 
 阶段契约（顺序、分支、每阶段必需产物、允许的回退、done 判据）由
 \`python3 scripts/pipeline_state.py describe\` 输出。**本正文与操作手册都从它派生**：
@@ -112,6 +116,18 @@ export function buildLoopSkill(config: Config, root: string = packageRoot()): Sk
    每项形如 \`{"txt": "<套件>.txt", "zip": "<套件>-豁免材料.zip", "records": "<申请记录>", "cases": <覆盖用例数>}\`。
    waiver 腿到此即可 \`set done\`，不必再走 mr/ci/ota/regression。
 
+3c. **smoke（可选，提交前冒烟 + 产品登记）**: 在**冒烟设备**上验证本次改动，并把「设备 → 产品」
+   结论落成状态。步骤：
+   - 取设备事实与产品：\`python3 skills/openharmony-ci-orchestrator/scripts/device_facts.py
+     --serial <sn> --repo-dir <源码树>\`，输出里 \`product\` 就是门禁要构建的 \`DEVICE\`
+     （例：\`a537_medical_edp_1920x1080\`）；多候选时用 \`--product\` 显式指定，脚本不猜。
+   - 冒烟本身按 \`openharmony-ota-upgrade\`（自编包）或门禁包的既有流程做：关键功能/复现路径
+     通过即为 PASS；失败就回 fix，不要带着失败结论去建 MR。
+   - 登记：\`python3 scripts/pipeline_state.py set smoke '{"smokeEvidence": {"serial": "<sn>",
+     "product": "<cpu>_<variant>", "verdict": "PASS", "evidence": ["<关键证据>"]}}'\`。
+   - 后续 mr 阶段用 \`--from-state ~/.dsh/pipeline-state.json\` 自动写出三行纪要；ci 阶段用同一
+     \`product\` 做 \`--expected-device\`。**产品口径不一致时会 blocked，不会拿别的产品顶上。**
+
 4. **mr（MR 提交与六维审查）**: 加载 skill \`glab-mr-submit\`，用其
    \`create_glab_mr.py\` 生成合规标题（[动作] [芯片] [XTS] 说明）、标签与标准记录，
    先 --dry-run 审查再执行；创建后按六维（安全/质量/缺陷/竞态/测试稳定性/可维护性）
@@ -122,8 +138,10 @@ export function buildLoopSkill(config: Config, root: string = packageRoot()): Sk
    MR 提交后 GitLab 平台**自带 CI** 会自动跑门禁（\`openharmony-mr-gate\` → Jenkins
    \`OpenHarmony-V6.1-MR-Gate\` → \`OpenHarmony-V6.1-MR-<芯片>\`），所以这一步**只读观察**：
    先用 \`ci_orchestrator.py observe --mr-iid --source-sha --target-branch --repo-dir
-   --phase3-profile <受信任 profile> --agent-sandbox danger-full-access\` 登记
-   （profile 同时决定认领哪个芯片），再用 \`reconcile\` 推进；流水线成功后按
+   --phase3-profile <受信任 profile> --expected-device <smoke 登记的产品>
+   --agent-sandbox danger-full-access\` 登记（profile 决定认领哪个芯片作业，\`--expected-device\`
+   决定**这轮只接受哪个产品**：门禁若构建了别的产品，认领直接 blocked，不下载、不 OTA），
+   再用 \`reconcile\` 推进；流水线成功后按
    \`MR_IID/SOURCE_SHA/TARGET_BRANCH\` 逐项核对并认领那次芯片构建——**绝不重新构建、
    绝不自己触发 Jenkins**。认领成功后由 phase-3 systemd 单元交接（受信任 profile 执行
    包下载/预检/OTA/回归）。
@@ -159,7 +177,7 @@ export function buildLoopSkill(config: Config, root: string = packageRoot()): Sk
 
   return {
     name: LOOP_SKILL_NAME,
-    description: 'OpenHarmony 修改-调试-测试闭环：分诊→修复→MR→CI→OTA→回归 八阶段状态机，任意阶段可单独进入',
+    description: 'OpenHarmony 修改-调试-测试闭环：分诊→修复→可选冒烟→MR→CI→OTA→回归 九阶段状态机，任意阶段可单独进入',
     whenToUse: '用户要求跑完整闭环、修改-调试-测试流程、或从测试报告一路走到回归验证',
     content,
     source: 'bundled',

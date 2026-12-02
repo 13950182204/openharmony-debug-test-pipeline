@@ -105,5 +105,82 @@ class MilestoneTests(unittest.TestCase):
         self.assertIn(milestone["title"], command)
 
 
+class VerificationBlockTests(unittest.TestCase):
+    """MR 纪要的三行设备/产品块：门禁靠它决定构建哪个 DEVICE，且不占 `具体:` 额度。"""
+
+    class Args:
+        smoke_device = None
+        regression_device = None
+        build_product = None
+        from_state = None
+
+    def args(self, **overrides):
+        args = self.Args()
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def test_block_is_split_out_of_the_body(self):
+        body = "具体:\n    修一个问题。\n\n冒烟设备: 150100424a4e4234520765692807890d\n构建产品: a537_medical_edp_1920x1080"
+        core, block = MODULE.split_verification_block(body)
+        self.assertEqual(core, "具体:\n    修一个问题。")
+        self.assertEqual(block, [("冒烟设备", "150100424a4e4234520765692807890d"),
+                                 ("构建产品", "a537_medical_edp_1920x1080")])
+
+    def test_regression_device_defaults_to_smoke_device(self):
+        lines = MODULE.resolve_verification(
+            self.args(smoke_device="150100424a4e4234520765692807890d",
+                      build_product=["a537_medical_edp_1920x1080"]), [])
+        self.assertEqual(lines, [
+            "冒烟设备: 150100424a4e4234520765692807890d",
+            "CI 回归设备: 150100424a4e4234520765692807890d",
+            "构建产品: a537_medical_edp_1920x1080",
+        ])
+
+    def test_existing_block_is_kept_when_nothing_is_passed(self):
+        declared = [("冒烟设备", "150100424a4e4234520765692807890d"),
+                    ("构建产品", "a333_medical_dsi_800x1280")]
+        self.assertEqual(MODULE.resolve_verification(self.args(), declared), [
+            "冒烟设备: 150100424a4e4234520765692807890d",
+            "CI 回归设备: 150100424a4e4234520765692807890d",
+            "构建产品: a333_medical_dsi_800x1280",
+        ])
+        self.assertEqual(MODULE.resolve_verification(self.args(), []), [])
+
+    def test_invalid_values_are_rejected(self):
+        with self.assertRaisesRegex(MODULE.MrError, "hdc serial"):
+            MODULE.resolve_verification(self.args(smoke_device="not a serial"), [])
+        with self.assertRaisesRegex(MODULE.MrError, "cpu>_<variant"):
+            MODULE.resolve_verification(self.args(build_product=["A537-BAD"]), [])
+        with self.assertRaisesRegex(MODULE.MrError, "At most"):
+            MODULE.resolve_verification(
+                self.args(build_product=["a333_x", "a537_y", "rk3568_z"]), [])
+
+    def test_state_file_supplies_smoke_evidence(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"stage": "smoke", "artifacts": {"smokeEvidence": {
+                "serial": "150100424a4e4234520765692807890d",
+                "product": "a537_medical_edp_1920x1080", "verdict": "PASS"}}}),
+                encoding="utf-8")
+            lines = MODULE.resolve_verification(self.args(from_state=str(path)), [])
+        self.assertIn("冒烟设备: 150100424a4e4234520765692807890d", lines)
+        self.assertIn("构建产品: a537_medical_edp_1920x1080", lines)
+
+    def test_verification_block_does_not_consume_detail_budget(self):
+        args = self.args()
+        args.max_body_lines = 2
+        args.max_body_chars = 40
+        args.max_title_chars = 30
+        subject = "[修复] 修正门禁产品选择"
+        body = "具体:\n    现象一行。\n    改动一行。\n\n冒烟设备: 150100424a4e4234520765692807890d\n构建产品: a537_medical_edp_1920x1080"
+        core, _ = MODULE.split_verification_block(body)
+        MODULE.validate_message_size(subject, core, False, args)
+        with self.assertRaisesRegex(MODULE.MrError, "limit is 2"):
+            MODULE.validate_message_size(subject, body, False, args)
+
+
 if __name__ == "__main__":
     unittest.main()
