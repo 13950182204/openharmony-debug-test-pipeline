@@ -368,6 +368,39 @@ def run_is_stale(state: dict[str, Any], mr: dict[str, Any],
     return bool(mr_sha) and mr_sha != recorded
 
 
+def check_product_request(state: dict[str, Any], device: str, chip: str,
+                          routing: dict[str, Any] | None) -> str:
+    """Return the blocked-event kind when the gate built a product this run rejects.
+
+    门禁按三处优先级选产品（MR 描述 `构建产品:` 行 > diff 触及 configs > 芯片默认）。
+    MR 描述的产品行要**新建 pipeline** 才会进入 `CI_MERGE_REQUEST_DESCRIPTION`
+    （job 重试复用创建时固化的旧描述），所以当门禁走了 diff routing 且构建的不是
+    本 run 要求的产品时，报 `missing_product_request` 并给出完整修复路径——这与
+    `product_mismatch` 的结果一致，但解释了为什么重试无效。
+    """
+    expected = str(state.get("trigger", {}).get("expected_device") or "").strip()
+    if expected and device != expected:
+        diff_routed = bool(routing) and routing.get("routing") == "diff routing"
+        if diff_routed:
+            add_event(
+                state, "missing_product_request",
+                f"Gate used diff routing and built {device!r} but this run requires "
+                f"{expected!r}; fix: 1) add '构建产品: {expected}' to the MR description; "
+                "2) create a NEW pipeline (POST /projects/:id/merge_requests/:iid/pipelines) "
+                "because CI_MERGE_REQUEST_DESCRIPTION is frozen at creation time and job "
+                "retries keep the old one; 3) if the platform gate product routing is not "
+                "deployed yet, have the platform admin deploy jenkins-auto-build MR!5 "
+                "(install-mr-gate-host.sh + deploy.py --apply) so the description line "
+                "takes effect")
+            return "missing_product_request"
+        add_event(state, "product_mismatch",
+                  f"Gate built {device!r} for {chip} but this run requires {expected!r}; "
+                  "add '构建产品: " + expected + "' to the MR description and rerun the "
+                  "platform pipeline instead of OTA-ing another product")
+        return "product_mismatch"
+    return ""
+
+
 def refresh_gate_state(state: dict[str, Any], *, host: str | None = None,
                        project: str | None = None) -> str:
     """Refresh one run's gate state from GitLab and return the new run state."""
@@ -511,15 +544,6 @@ def parse_gate_plan(console_text: str) -> dict[str, Any] | None:
     return None
 
 
-def gate_plan_for(opener: Any, build: dict[str, Any], headers: dict[str, str],
-                  timeout: int) -> dict[str, Any] | None:
-    try:
-        console = build_console_text(opener, build["url"], headers, timeout=timeout)
-    except JenkinsError:
-        return None
-    return parse_gate_plan(console)
-
-
 def plan_devices(plan: dict[str, Any] | None, chip: str) -> list[str]:
     """Devices the gate recorded for one chip; the gate selects at most one per chip."""
     if not isinstance(plan, dict):
@@ -629,6 +653,7 @@ def adopt_gate_build(root: Path, state: dict[str, Any], opener: Any, headers: di
             "Run has no chip selected; register with --phase3-profile so the chip is fixed"
         )
     plan: dict[str, Any] | None = None
+    routing: dict[str, Any] | None = None
     try:
         gate = locate_gate_build(opener, base_url, headers, timeout, trigger, gate_job)
     except (JenkinsError, OrchestratorError) as error:
@@ -652,7 +677,17 @@ def adopt_gate_build(root: Path, state: dict[str, Any], opener: Any, headers: di
             add_event(state, "gate_build_pending",
                       f"Gate build {gate['url']} is not finished successfully yet")
             return state["status"]
-        plan = gate_plan_for(opener, gate, headers, timeout)
+        console: str | None = None
+        try:
+            console = build_console_text(opener, gate["url"], headers, timeout=timeout)
+        except JenkinsError:
+            console = None
+        plan = parse_gate_plan(console) if console else None
+        routing = platform.gate_routing(console) if console else None
+        if routing is not None:
+            trigger["platform"]["gate_routing"] = {
+                key: routing.get(key) for key in ("request", "routing")
+            }
         plan_chips: list[str] = []
         if plan is not None:
             raw_chips = plan.get("chips")
@@ -668,14 +703,14 @@ def adopt_gate_build(root: Path, state: dict[str, Any], opener: Any, headers: di
     except JenkinsError as error:
         raise OrchestratorError(read_error_hint(error)) from error
     device = verify_claimed_device(profile, chip, plan, chip_build["parameters"])
-    expected = (trigger.get("expected_device") or "").strip()
-    if expected and device != expected:
-        add_event(state, "product_mismatch",
-                  f"Gate built {device!r} for {chip} but this run requires {expected!r}; "
-                  "add '构建产品: " + expected + "' to the MR description and rerun the "
-                  "platform pipeline instead of OTA-ing another product")
+    blocked_kind = check_product_request(state, device, chip, routing)
+    if blocked_kind:
+        expected = (trigger.get("expected_device") or "").strip()
+        state["status"] = "blocked"
+        state.setdefault("build", {})["adopt_error"] = (
+            f"{blocked_kind}: built {device!r}, expected {expected!r}")
         raise OrchestratorError(
-            f"Gate built {device!r} but this run requires {expected!r} (product_mismatch)")
+            f"Gate built {device!r} but this run requires {expected!r} ({blocked_kind})")
     artifacts, artifact_error = collect_build_artifacts(
         opener, chip_build["url"], headers, timeout
     )

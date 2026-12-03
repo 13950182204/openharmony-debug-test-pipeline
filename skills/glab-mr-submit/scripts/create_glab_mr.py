@@ -1099,11 +1099,111 @@ def execute(args):
     verify_mr(repo, remote, hostname, mr_url, branch, target, subject, body, files, labels, milestone)
 
 
+def glab_mr_api(repo, hostname, project, endpoint, method="GET", form=None):
+    command = ["glab", "api", "--hostname", hostname, "--method", method,
+               f"projects/{project}/{endpoint}"]
+    for key, value in (form or {}).items():
+        command.extend(["-f", f"{key}={value}"])
+    result = run(command, repo, check=False, capture=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:400]
+        raise MrError(f"glab api {method} merge_requests/{endpoint} failed: {detail}")
+    return result.stdout
+
+
+def verify_screenshot_section(body):
+    """截图节只允许 GitLab /uploads/ 链接（skill 硬规则：本地路径会渲染成坏图）。"""
+    section = section_body(body, "## 测试结果截图:")
+    for link in markdown_image_links(section):
+        if not link.startswith("/uploads/"):
+            raise MrError(
+                f"Screenshot section must only reference GitLab /uploads/ links, got: {link}. "
+                "Do not hand-write local image paths into the description")
+
+
+def execute_update(args):
+    """Same-MR 修复路径：更新已存在 MR 的描述与测试截图（内容已推送，不碰 git 索引）。
+
+    与创建路径共用同一套校验（validate_message / validate_message_size /
+    resolve_verification / upload_screenshots / append_screenshot_links），
+    更新后回读校验：截图节只含 /uploads/ 链接，且描述逐字落盘。
+    """
+    iid = str(args.update_mr or "").strip()
+    if not iid.isdigit():
+        raise MrError("--update-mr requires a numeric merge request IID")
+    if args.files:
+        raise MrError("--files does not apply to --update-mr: the change must already be pushed")
+    # 与仓库/GitLab 无关的文本校验先行：坏输入在碰 git、glab 之前就被拒绝。
+    screenshot_paths = args.screenshot or []
+    subject, body = "", ""
+    if args.message_file:
+        subject, body, _ = parse_message(args.message_file)
+        related = validate_message(subject, body, [], screenshot_paths)
+        validate_message_size(subject, split_verification_block(body)[0], related, args)
+        core, declared = split_verification_block(body)
+        verification = resolve_verification(args, declared)
+        if verification:
+            body = core.rstrip() + "\n\n" + "\n".join(verification)
+    ensure_screenshot_files(screenshot_paths)
+    repo = Path(args.repo).resolve()
+    defaults = load_defaults(Path(args.defaults).resolve() if args.defaults else DEFAULTS_PATH)
+    prefs = load_mr_preferences()
+    remote = args.remote or defaults.get("REMOTE", "origin")
+    hostname = args.hostname or defaults.get("GITLAB_HOST", "")
+    api_protocol = defaults.get("API_PROTOCOL", "https")
+    if not hostname:
+        raise MrError("GitLab host is not configured; set GITLAB_HOST in defaults.env or pass --hostname")
+    ensure_repo(repo)
+    ensure_glab_auth(repo, hostname, api_protocol)
+    project = encoded_project_path(repo, remote)
+
+    payload = glab_mr_api(repo, hostname, project, f"merge_requests/{iid}")
+    try:
+        current = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise MrError(f"GitLab returned invalid JSON for MR !{iid}") from exc
+    if not subject:
+        subject = str(current.get("title") or "")
+    if not body:
+        body = str(current.get("description") or "")
+        if not body:
+            raise MrError(f"MR !{iid} has an empty description; nothing to update safely")
+    if args.screenshot:
+        # 截图默认走测试记录格式；没有标题节的旧描述必须先用 --message-file 重写为七节模板。
+        if "## 测试结果截图:" not in body:
+            raise MrError(
+                f"MR !{iid} description has no '## 测试结果截图:' heading; "
+                "pass --message-file with the standard record template first")
+
+    print(f"Planned glab MR update for !{iid}:")
+    print("mr_title:", subject)
+    print("screenshots:")
+    print("\n".join(f"  - {path}" for path in screenshot_paths) or "  - none")
+    if args.dry_run:
+        print("dry_run: true")
+        return
+
+    links = upload_screenshots(repo, remote, hostname, screenshot_paths) if screenshot_paths else []
+    body = append_screenshot_links(body, links)
+    verify_screenshot_section(body)
+    form = {"description": body}
+    if args.message_file:
+        form["title"] = subject
+    glab_mr_api(repo, hostname, project, f"merge_requests/{iid}", method="PUT", form=form)
+    updated = json.loads(glab_mr_api(repo, hostname, project, f"merge_requests/{iid}"))
+    remote_description = str(updated.get("description") or "")
+    if remote_description.strip() != body.strip():
+        raise MrError(f"MR !{iid} description did not round-trip after the update")
+    print(f"Verified MR !{iid} description update"
+          + (f" with {len(links)} new screenshot(s)" if links else ""))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Create a compliant glab merge request.")
     parser.add_argument("--repo", default=".", help="Git repository path")
-    parser.add_argument("--message-file", required=True, help="Commit message file")
-    parser.add_argument("--files", nargs="+", required=True, help="Exact files to stage and commit")
+    parser.add_argument("--message-file", help="Commit message file (required to create; optional for --update-mr)")
+    parser.add_argument("--files", nargs="+", help="Exact files to stage and commit (creation only)")
+    parser.add_argument("--update-mr", help="Update an existing merge request IID instead of creating one")
     parser.add_argument("--defaults", help="Optional defaults.env path")
     parser.add_argument("--remote", help="Override remote")
     parser.add_argument("--base-version", help="Override base version, e.g. v6.1.0.31")
@@ -1130,7 +1230,14 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Validate and print actions without mutating git or GitLab")
     args = parser.parse_args()
     try:
-        execute(args)
+        if args.update_mr:
+            execute_update(args)
+        else:
+            if not args.message_file:
+                raise MrError("--message-file is required unless --update-mr is given")
+            if not args.files:
+                raise MrError("--files is required unless --update-mr is given")
+            execute(args)
     except MrError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

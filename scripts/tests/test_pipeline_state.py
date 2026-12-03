@@ -285,3 +285,87 @@ class StageGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FunctionalDefectOriginTests(unittest.TestCase):
+    """O2：功能缺陷轮（无 xdevice 报告）合法入口——report 以 note 为准，可直推 smoke。"""
+
+    @staticmethod
+    def state(stage, **artifacts):
+        return {"stage": stage, "artifacts": dict(artifacts)}
+
+    def test_functional_defect_report_requires_note_not_reportdir(self) -> None:
+        errors = pipeline_state.check_advance(
+            self.state(None), "report",
+            {"origin": "functional-defect", "note": "BT 5s 自杀竞争，无 xdevice 报告",
+             "devices": ["150100424a4e4234520765692807890d"]}, force=False)
+        self.assertEqual(errors, [])
+
+    def test_functional_defect_report_still_requires_a_note(self) -> None:
+        errors = pipeline_state.check_advance(
+            self.state(None), "report", {"origin": "functional-defect"}, force=False)
+        self.assertTrue(any("note" in error for error in errors), errors)
+
+    def test_xts_report_still_requires_reportdir(self) -> None:
+        errors = pipeline_state.check_advance(
+            self.state(None), "report", {"origin": "xts-report"}, force=False)
+        self.assertTrue(any("reportDir" in error for error in errors), errors)
+
+    def test_functional_defect_can_reach_smoke_then_mr_without_force(self) -> None:
+        artifacts = {"origin": "functional-defect", "note": "BT 修复轮",
+                     "devices": ["150100424a4e4234520765692807890d"]}
+        errors = pipeline_state.check_advance(self.state(None), "report", artifacts,
+                                              force=False)
+        self.assertEqual(errors, [])
+        merged = dict(artifacts)
+        merged.update({"smokeEvidence": {"serial": "150100424a4e4234520765692807890d",
+                                         "product": "a537_medical_edp_1920x1080"}})
+        self.assertEqual(pipeline_state.check_advance(
+            self.state("report", **artifacts), "smoke", merged, force=False), [])
+        self.assertEqual(pipeline_state.check_advance(
+            self.state("smoke", **merged), "mr", merged | {"mrIid": 314}, force=False), [])
+
+    def test_functional_defect_does_not_relax_the_done_gate(self) -> None:
+        artifacts = {"origin": "functional-defect", "note": "BT 修复轮", "mrIid": 314}
+        errors = pipeline_state.check_advance(
+            self.state("regression", **artifacts), "done", artifacts, force=False)
+        self.assertTrue(any("regressionResult" in error for error in errors), errors)
+
+    def test_origin_value_is_validated(self) -> None:
+        errors, _ = pipeline_state.validate_stage_artifacts(
+            "report", {"origin": "vibe", "note": "x"})
+        self.assertTrue(any("origin" in error for error in errors), errors)
+
+
+class EvidenceExistenceTests(unittest.TestCase):
+    """O6：路径形态的证据引用检查存在性——缺省警告、--strict-evidence 报错。"""
+
+    def test_missing_absolute_evidence_path_warns_by_default(self) -> None:
+        errors, warnings = pipeline_state.validate_stage_artifacts(
+            "smoke", {"smokeEvidence": "/definitely/not/here/evidence.json"})
+        self.assertEqual(errors, [])
+        self.assertTrue(any("/definitely/not/here" in item for item in warnings), warnings)
+
+    def test_strict_mode_turns_missing_evidence_into_errors(self) -> None:
+        errors, _ = pipeline_state.validate_stage_artifacts(
+            "smoke", {"smokeEvidence": "/definitely/not/here/evidence.json"},
+            strict_evidence=True)
+        self.assertTrue(any("/definitely/not/here" in item for item in errors), errors)
+
+    def test_regression_evidence_list_is_checked_but_prose_is_ignored(self) -> None:
+        result = {"status": "PASS",
+                  "evidence": ["回归通过", "/definitely/not/here/shot.jpeg"]}
+        errors, warnings = pipeline_state.validate_stage_artifacts("regression",
+                                                                  {"regressionResult": result})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("shot.jpeg", warnings[0])
+        errors, _ = pipeline_state.validate_stage_artifacts(
+            "regression", {"regressionResult": result}, strict_evidence=True)
+        self.assertEqual(len(errors), 1)
+
+    def test_non_path_evidence_never_warns(self) -> None:
+        errors, warnings = pipeline_state.validate_stage_artifacts(
+            "regression", {"regressionResult": {"status": "PASS",
+                                                "evidence": ["BT enabled", "0x0D=24"]}})
+        self.assertEqual((errors, warnings), ([], []))

@@ -23,6 +23,11 @@ DEFAULT_PROJECT = "harmony/system/v9611/openharmony_V6.1"
 GATE_TARGET_BRANCHES = ("v6.1.0.31_release", "v6.1.0.35_lts")
 GATE_JOB = "openharmony-mr-gate"
 GATE_BUILD_PATTERN = re.compile(r"Jenkins gate:\s*(\S+)")
+# bridge.py 在 job trace 里打印的产品路由行：`Gate product request: (none, diff routing)`
+# 或 `Gate product request: (a537_medical_edp_1920x1080, product request)`。
+PRODUCT_REQUEST_PATTERN = re.compile(
+    r"Gate product request:\s*\((?P<request>[^)]*),\s*(?P<routing>[^)]+)\)")
+PLAN_JSON_PREFIX = '{"chips"'
 SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 # GitLab pipeline status -> 本插件 run 状态
@@ -122,6 +127,38 @@ def gate_build_url(trace: str) -> str | None:
     """
     match = GATE_BUILD_PATTERN.search(trace or "")
     return match.group(1) if match else None
+
+
+def gate_routing(trace: str | None) -> dict[str, Any] | None:
+    """Parse the bridge's product-request line and gate plan JSON from a gate job trace.
+
+    返回 `{"request", "routing", "plan_devices", "requested"}`；trace 里两者都找不到时返回
+    None（老版本 bridge / trace 被裁剪），调用方应保持 fail-open。
+    """
+    if not trace:
+        return None
+    match = PRODUCT_REQUEST_PATTERN.search(trace)
+    plan: dict[str, Any] | None = None
+    for line in trace.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith(PLAN_JSON_PREFIX):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("devices"), list):
+            plan = parsed
+    if match is None and plan is None:
+        return None
+    request = match.group("request").strip() if match else None
+    return {
+        # bridge.py 在"没有产品请求"时打印字面量 `none`，归一化为 None。
+        "request": None if request in (None, "", "none") else request,
+        "routing": match.group("routing").strip() if match else None,
+        "plan_devices": plan.get("devices") if plan is not None else None,
+        "requested": plan.get("requested") if plan is not None else None,
+    }
 
 
 def head_pipeline(mr: dict[str, Any]) -> dict[str, Any] | None:

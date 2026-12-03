@@ -798,6 +798,36 @@ def artifact_url(state: dict[str, Any], relative_path: str) -> str:
     return f"{state['build']['url'].rstrip('/')}/artifact/{quote(resolved, safe='/')}"
 
 
+def package_device_tokens(names: list[str]) -> set[str]:
+    """从归档产物文件名里解析设备 token（O4：包-设备一致性）。
+
+    已知脏数据：a333 芯片作业出的 OTA 文件名会带 a333 前缀而整包名是 a537（实测
+    MR314 #151），所以对**全部**归档名取并集，任一命中 expected 即通过；全都不命中才拦。
+    文件名尾部可能的构建日期（`_20261203`）会被剥掉。
+    """
+    token_pattern = re.compile(r"(?<![A-Za-z0-9])(a333|a537|rk3568)_[a-z0-9_]+")
+    tokens: set[str] = set()
+    for name in names:
+        base = name.rsplit("/", 1)[-1]
+        for match in token_pattern.finditer(base):
+            token = re.sub(r"_(?:19|20)\d{6}$", "", match.group(0)).rstrip("_")
+            tokens.add(token)
+    return tokens
+
+
+def verify_package_device(names: list[str], expected: str | None) -> None:
+    """Download 前的一致性闸门：归档名里完全找不到 expected 设备时拒绝下载。"""
+    expected = str(expected or "").strip()
+    if not expected:
+        return
+    tokens = package_device_tokens(names)
+    if not tokens or expected in tokens:
+        return
+    raise Phase3Error(
+        f"product_mismatch: archived package names carry devices {sorted(tokens)!r} "
+        f"but this run expects {expected!r}; refuse to download/OTA another product")
+
+
 def download_artifact(state: dict[str, Any], candidates: list[str],
                       destination: Path) -> tuple[str, Path]:
     """Download the first candidate that resolves to exactly one archived OTA package.
@@ -809,6 +839,10 @@ def download_artifact(state: dict[str, Any], candidates: list[str],
         item["relativePath"] for item in fetch_artifacts(state)
         if isinstance(item.get("relativePath"), str)
     )
+    verify_package_device(
+        names,
+        (state.get("trigger", {}).get("expected_device")
+         or (state.get("build") or {}).get("device")))
     resolved = select_artifact_name(names, candidates)
     url = f"{state['build']['url'].rstrip('/')}/artifact/{quote(resolved, safe='/')}"
     if destination.is_file() and destination.stat().st_size and zipfile.is_zipfile(destination):

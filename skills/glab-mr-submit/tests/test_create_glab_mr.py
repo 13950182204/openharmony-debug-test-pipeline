@@ -184,3 +184,50 @@ class VerificationBlockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UpdateMrTests(unittest.TestCase):
+    """--update-mr：Same-MR 修复路径（不碰 git，只更新描述与截图）。"""
+
+    @staticmethod
+    def make_args(**overrides):
+        from types import SimpleNamespace
+        base = dict(repo="/nonexistent", message_file=None, files=None,
+                    update_mr="314", screenshot=None, defaults=None,
+                    remote=None, hostname=None, dry_run=True)
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_requires_numeric_iid(self):
+        with self.assertRaisesRegex(MODULE.MrError, "numeric"):
+            MODULE.execute_update(self.make_args(update_mr="mr314"))
+
+    def test_rejects_files_with_update_mr(self):
+        with self.assertRaisesRegex(MODULE.MrError, "already be pushed"):
+            MODULE.execute_update(self.make_args(files=["a.txt"]))
+
+    def test_screenshot_section_only_allows_uploads_links(self):
+        body = ("## 测试结果:\n\n- PASS\n\n## 测试结果截图:\n\n"
+                "![x](/uploads/abc/x.png)\n")
+        MODULE.verify_screenshot_section(body)  # 不抛
+        bad = body.replace("/uploads/abc/x.png", "/tmp/x.png")
+        with self.assertRaisesRegex(MODULE.MrError, "/uploads/"):
+            MODULE.verify_screenshot_section(bad)
+
+    def test_append_screenshot_links_lands_in_screenshot_section(self):
+        body = MODULE.append_screenshot_links(
+            "## 测试结果:\n\n- PASS\n\n## 测试结果截图:\n", ["/uploads/abc/x.png"])
+        section = MODULE.section_body(body, "## 测试结果截图:")
+        self.assertIn("/uploads/abc/x.png", section)
+
+    def test_message_file_update_validates_the_record(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                         encoding="utf-8") as handle:
+            handle.write("[修复] [A333/A537] [XTS] 标题\n\n"
+                         "## 具体:\n\n描述不足\n")
+            path = handle.name
+        from types import SimpleNamespace
+        args = self.make_args(message_file=path, screenshot=["/nonexistent.png"])
+        with self.assertRaises(MODULE.MrError):
+            MODULE.execute_update(args)  # 校验在访问 GitLab 前发生

@@ -67,6 +67,26 @@ dsh plugin --profile web add link:/home/cx/os/openharmony-debug-test-pipeline
 内网/离线改用 `pnpm pack` 出的 tarball 安装（Windows 侧路径），不要用 `link:`/`file:` 指向 WSL 仓库。
 装完**重启 DSH** 生效；GitLab 凭据在设置页「GitLab 凭据」填写。
 
+### 直接执行约定（触发短语）
+
+用户说「**使用开源鸿蒙闭环插件**」（或明确要求跑闭环/继续闭环）时，agent 直接按状态机推进，
+**不逐阶段请示**：
+
+- 阶段推进用 `scripts/pipeline_state.py`（set/note/status），先 `describe` 看契约再动作；
+  功能缺陷轮（没有 xdevice 报告）用 `set report '{"origin":"functional-defect","note":...}'`
+  作为合法入口，可直推 smoke。
+- 冒烟设备 → 门禁产品用 `device_facts.py --serial <sn> --repo-dir <源码树>` 只读推导；
+  MR 描述必须带 `冒烟设备:` / `CI 回归设备:` / `构建产品:` 三行，格式按 `glab-mr-submit`
+  模板（测试类 MR 用 `## 具体:` 等七节 Markdown，截图只写 GitLab `/uploads/` 链接）。
+- 门禁 `构建产品:` 行需**新建 pipeline** 才生效（`CI_MERGE_REQUEST_DESCRIPTION` 创建时固化，
+  job 重试无效）；observe 会自动拦截 diff routing 构建错产品的情况并给出修复路径。
+- 证据取证用 `smoke_capture.py --serial <sn> --checks bt,display --out <目录>` 一键产出
+  evidence.json + 截图，目录直接作 `smokeEvidence`。
+- OTA 按 openharmony-ota-upgrade 全量包流程：preflight → write_updater → reboot updater →
+  updater_result 与启动后回归；回归证据含 hilog 计数与 UI 截图。
+- 真实动作（push/force-push、MR 更新、OTA 刷机）在用户当轮指令覆盖的范围内直接执行；
+  超出范围（删分支、改共享基础设施、触发构建）仍先确认——本插件对平台 CI 保持只读。
+
 ## 三、使用方法
 
 **起一轮闭环**：直接说「跑一遍完整闭环，报告在 `<报告目录>`」。编排 skill 会按状态机推进，

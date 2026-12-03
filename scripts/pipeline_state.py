@@ -63,6 +63,10 @@ STAGE_REQUIRED = {
     "ota": ("otaResult", "otaSerial"),
     "regression": ("regressionResult",),
 }
+# 本轮起点：XTS 报告轮（默认）从 report 进入；功能缺陷轮（BT/构建/移植类修复，
+# 没有 xdevice 报告）以 origin=functional-defect 登记后，report 只要求 note，
+# 且允许直接推进到 smoke/fix，不再要求真实 reportDir。
+REPORT_ORIGINS = ("xts-report", "functional-defect")
 
 
 def token_totals() -> dict | None:
@@ -168,7 +172,24 @@ def looks_like_test_class(name: str) -> bool:
     return bool(name) and name[0].islower()
 
 
-def validate_stage_artifacts(stage: str, artifacts: dict) -> tuple[list[str], list[str]]:
+def _path_like(item: str) -> bool:
+    """仅把绝对/POSIX 形态的字符串当证据路径校验；'PASS' 之类描述不在此列。"""
+    return item.startswith("/") or item.startswith("~/")
+
+
+def _evidence_paths(artifacts: dict, stage: str) -> list[str]:
+    """从 smokeEvidence / regressionResult 里收集形如路径的证据引用。"""
+    value = artifacts.get("smokeEvidence" if stage == "smoke" else "regressionResult")
+    if isinstance(value, str) and _path_like(value):
+        return [value]
+    if isinstance(value, dict):
+        return [item for item in value.get("evidence") or []
+                if isinstance(item, str) and _path_like(item)]
+    return []
+
+
+def validate_stage_artifacts(stage: str, artifacts: dict,
+                             strict_evidence: bool = False) -> tuple[list[str], list[str]]:
     """校验一个阶段写入的产物形状，返回 (errors, warnings)。
 
     为什么需要：`set` 原先接受任意 JSON，于是出现过 `failedCases: 3`（数量而非清单）与
@@ -201,6 +222,21 @@ def validate_stage_artifacts(stage: str, artifacts: dict) -> tuple[list[str], li
         report_dir = artifacts.get("reportDir")
         if report_dir is not None and (not isinstance(report_dir, str) or not report_dir):
             errors.append(f"reportDir 必须是非空字符串，收到 {report_dir!r}")
+        origin = artifacts.get("origin")
+        if origin is not None and origin not in REPORT_ORIGINS:
+            errors.append(f"origin 必须是 {' / '.join(REPORT_ORIGINS)} 之一，收到 {origin!r}")
+        if origin == "functional-defect" and not str(artifacts.get("note") or "").strip():
+            errors.append("origin=functional-defect 时必须写 note（缺陷来源与影响面），"
+                          "reportDir 可缺省")
+        return errors, warnings
+    if stage in ("smoke", "regression"):
+        # 证据存在性：路径形态的引用必须真实存在（文件可能在本机临时目录被清理，
+        # 所以缺省只警告；--strict-evidence 时升级为错误，供正式交付前把关）。
+        for item in _evidence_paths(artifacts, stage):
+            if not Path(item).expanduser().exists():
+                message = f"evidence path 不存在: {item}"
+                (errors if strict_evidence else warnings).append(
+                    message + ("" if strict_evidence else "（仅警告；--strict-evidence 将拒绝写入）"))
         return errors, warnings
     if stage != "triage":
         return errors, warnings
@@ -298,7 +334,10 @@ def check_advance(state: dict, stage: str, artifacts: dict, force: bool) -> list
                 "本轮走过 MR（fix→mr 分支），done 必须带通过的 regressionResult；回归没通过不能宣布闭环")
     if force:
         return errors
+    origin_defect = merged.get("origin") == "functional-defect"
     required = STAGE_REQUIRED.get(stage)
+    if stage == "report" and origin_defect:
+        required = ("note",)
     if required and not any(merged.get(key) for key in required):
         errors.append(f"{stage} 阶段缺少核心产物（{' / '.join(required)}）；"
                       "只想记事件请用 note，不要用 set 推进")
@@ -309,6 +348,9 @@ def check_advance(state: dict, stage: str, artifacts: dict, force: bool) -> list
         # fix 与 waiver 是并行的两条腿，任一登记即可，故不参与该校验。
         for earlier in STAGE_ORDER[:stage_index(stage)]:
             keys = STAGE_REQUIRED.get(earlier)
+            if earlier == "report":
+                # 功能缺陷轮没有 xdevice 报告：report 以 note 为准（O2）。
+                keys = ("note",) if origin_defect else keys
             if not keys or earlier in BRANCH_STAGES or earlier in SOFT_STAGES:
                 continue
             if not any(merged.get(key) for key in keys):
@@ -359,9 +401,13 @@ def cmd_set(args: argparse.Namespace, state: dict) -> int:
     if not isinstance(artifacts, dict):
         print("error: artifacts 必须是 JSON 对象", file=sys.stderr)
         return 2
-    errors, warnings = validate_stage_artifacts(args.stage, artifacts)
+    errors, warnings = validate_stage_artifacts(args.stage, artifacts,
+                                                strict_evidence=args.strict_evidence)
     report_dir = artifacts.get("reportDir")
-    if (args.stage == "report" and not args.force and isinstance(report_dir, str) and report_dir
+    origin_defect = artifacts.get("origin") == "functional-defect" or (
+        args.stage != "report" and (state.get("artifacts") or {}).get("origin") == "functional-defect")
+    if (args.stage == "report" and not origin_defect and not args.force
+            and isinstance(report_dir, str) and report_dir
             and (report_dir.startswith("/") or report_dir.startswith("~"))
             and not Path(report_dir).expanduser().is_dir()):
         # 只校验本机可判定的 POSIX 形态；Windows 盘符 / UNC 形态交给调用方。
@@ -379,10 +425,13 @@ def cmd_set(args: argparse.Namespace, state: dict) -> int:
         archive_previous_round(state, report_dir)
     state["stage"] = args.stage
     state["artifacts"].update(artifacts)
+    origin_note = ""
+    if args.stage == "report" and state["artifacts"].get("origin") == "functional-defect":
+        origin_note = "（origin=functional-defect：功能缺陷轮，report 以 note 为准，可直推 smoke）"
     state["events"].append({
         "at": datetime.now(timezone.utc).isoformat(),
         "stage": args.stage,
-        "note": f"进入阶段 {args.stage}，记录产物 {', '.join(artifacts)}",
+        "note": f"进入阶段 {args.stage}，记录产物 {', '.join(artifacts)}{origin_note}",
     })
     return 0
 
@@ -436,6 +485,8 @@ def main(argv: list[str]) -> int:
     p_set.add_argument("artifacts_json", help="产物 JSON 对象，如 '{\"mrIid\": 168}'")
     p_set.add_argument("--force", action="store_true",
                        help="越过空转/回退校验（done 判据不可越过）")
+    p_set.add_argument("--strict-evidence", action="store_true",
+                       help="evidence 路径不存在时拒绝写入（缺省只警告）")
     p_set.set_defaults(handler=cmd_set)
 
     p_note = sub.add_parser("note", help="追加一条流水线事件")
@@ -496,6 +547,13 @@ def cmd_describe() -> int:
         "branches": list(BRANCH_STAGES),
         "backtracks": {stage: list(targets) for stage, targets in BACKTRACKS.items()},
         "required": {stage: list(keys) for stage, keys in STAGE_REQUIRED.items()},
+        "reportOrigins": {
+            "values": list(REPORT_ORIGINS),
+            "functional-defect": "没有 xdevice 报告的功能缺陷轮：report 只要求 note，"
+                                 "可直推 smoke；走过 MR 后 done 仍需通过的 regressionResult",
+        },
+        "evidencePolicy": "smoke/regression 里路径形态的 evidence 引用会被检查存在性；"
+                          "缺省只警告，--strict-evidence 时拒绝写入",
         "doneRequires": {
             "anyOf": ["waiverRecords", "regressionResult"],
             "regressionPass": ["status=PASS", "failed=0 且 total>0", "status=INCONCLUSIVE 且 smokeOnly=true"],
